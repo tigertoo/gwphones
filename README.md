@@ -1347,7 +1347,9 @@ fails straight away (alert 40, `handshake_failure`) and nothing shows in
 the access log; `tcpdump -X` on port 443 shows it. The nginx site
 `pbx-prov` serves `pbx.amapforyourmoney.com` and the tenants' hostnames
 (`server_name pbx.amapforyourmoney.com *.sip.amapforyourmoney.com;`) with
-the RSA certificate from the section above, which covers both, and passes `/prov/yealink/` to port 8010; keep its
+the RSA certificate from the section above, which covers both, and passes `/prov/yealink/` and `/prov/cisco/`
+(Cisco desk phones, below) to port 8010, each in its own `location` (`proxy_pass http://127.0.0.1:8010/prov/cisco/;`
+with the same `Host` and `X-Real-IP` headers); anything else gets nginx's 404. Keep its
 ciphers including `DHE-RSA-AES256-GCM-SHA384`. To check what the phone
 needs:
 
@@ -1490,7 +1492,8 @@ The file is a `<flat-profile>` of the phone's own setting names (spaces to
 underscores, `_N_` for a line or key; the phone silently ignores names it
 doesn't know, so each one was checked on the phone): line 1 is the
 extension over TLS with SRTP required, the other lines are off, and the
-other line keys are busy lamps (`fnc=blf+sd+cp`) for the same extensions a
+other line keys are busy lamps (`fnc=blf+sd+cp;sub=<ext>@$PROXY;usr=$USER@$PROXY`: without
+`usr=` and `$PROXY` the subscription fails, the key flashing orange) for the same extensions a
 Yealink gets. The phone's own forwarding and do-not-disturb codes are
 cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
 for any ringing extension); `*97`/`*98` stay voicemail. Not for Cisco yet:

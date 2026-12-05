@@ -55,7 +55,8 @@ def test_challenge_then_profile(cisco):
     assert p["Cfwd_All_Act_Code"] == "" and p["DND_Act_Code"] == "" and p["Call_Pickup_Code"] == "**"
     assert p["Group_Call_Pickup_Code"] == "*8"
     # busy lamps for the main tenant's other extensions, as many as the 6861's 4 keys allow
-    assert p["Extended_Function_2_"].startswith("fnc=blf+sd+cp;sub=202@") and "sub=203@" in p["Extended_Function_3_"]
+    assert p["Extended_Function_2_"].startswith("fnc=blf+sd+cp;sub=202@$PROXY;usr=$USER@$PROXY;nme=202 ")
+    assert "sub=203@$PROXY" in p["Extended_Function_3_"]
     assert p["Extension_2_"] == "Disabled" and p["Extended_Function_4_"] == ""
     assert "Extended_Function_5_" not in p
     assert p["Line_Enable_2_"] == "No"
@@ -80,7 +81,7 @@ def test_tenant_phone_and_names_that_could_break_xml(cisco):
     code = pbx.tenant_names(pbx.get_db(), acme).code
     assert p["User_ID_1_"] == f"{code}202" and p["Display_Name_1_"] == 'Mary "Desk" & Co'
     assert p["Short_Name_2_"].startswith("201 O'Brien & <Sons>") and ";" not in p["Short_Name_2_"]
-    assert "sub=201@" in p["Extended_Function_2_"] and "203" not in p["Extended_Function_3_"]
+    assert "sub=201@$PROXY" in p["Extended_Function_2_"] and "203" not in p["Extended_Function_3_"]
 
 
 def test_never_yealink_rps_and_the_dashboard(cisco):

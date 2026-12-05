@@ -354,8 +354,10 @@ def build_cisco(conn, phone) -> str:
         label = f"{r['ext']} {re.sub(r'[;=]', ' ', re.sub(r'[\r\n]', ' ', r['name']))}"[:40]
         put(f"Extension_{n}_", "Disabled")
         put(f"Short_Name_{n}_", label)
-        # busy lamp + speed dial + call pickup, as the CP-6861 took it
-        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@{host};nme={label}")
+        # busy lamp + speed dial + call pickup (Cisco's documented form): sub= the extension watched, usr= which
+        # of the phone's lines subscribes; $PROXY and $USER are the phone's own (line 1's server and port, its
+        # login), so the subscription goes where line 1 registers, over TLS, not to the bare host on port 5060.
+        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@$PROXY;usr=$USER@$PROXY;nme={label}")
     for n in range(len(targets) + 2, keys + 1):  # the rest cleared, so a removed extension's key goes
         put(f"Extension_{n}_", "Disabled")
         put(f"Short_Name_{n}_", "")
