@@ -73,7 +73,8 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
   const newPassword = async () => {
     if (!window.confirm(`Make a new provisioning password for ${p.mac_pretty}? The phone can't fetch changes until you `
       + "enter the new one on it.")) return;
-    const r = await a.run(() => post(`/desk-phones/${p.mac}/new-password`), "New password made: enter it on the phone.");
+    const r = await a.run(() => post(`/desk-phones/${p.mac}/new-password`),
+      p.make === "cisco" ? "New password made: paste the new Profile Rule on the phone." : "New password made: enter it on the phone.");
     if (r) onChange();
   };
   const remove = async () => {
@@ -85,7 +86,7 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
       <button className="row-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="ext">{p.ext}</span>
         <span className="grow">{name(p.ext) || "Extension " + p.ext}
-          <span className="small muted block">{p.model || "Yealink"} · {p.mac_pretty}</span></span>
+          <span className="small muted block">{p.model || "Yealink"}{p.firmware ? ` (${p.firmware})` : ""} · {p.mac_pretty}</span></span>
         <span className={`tag ${fetched ? "" : "tag-off"}`}>{fetched ? "Set up" : "Not set up yet"}</span>
       </button>
       {open && (
@@ -94,6 +95,24 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
             : "It hasn't fetched its settings yet."}</p>
           {p.upgrade_to && !p.upgrade_stuck && <p className="small muted">Its firmware ({p.firmware}) is being updated to {p.upgrade_to}: it
             restarts by itself, in a few minutes, when it next checks.</p>}
+          {p.make === "cisco" ? <>
+          <div className="block">
+            <strong>On the Cisco's web page (sign in as admin → advanced → Voice → Provisioning), Profile Rule:</strong>
+            <Copy label="Profile Rule" value={p.profile_rule} />
+          </div>
+          <details>
+            <summary>How to set up the phone</summary>
+            <ol className="steps small">
+              <li>Plug the phone in and find its IP address: the Applications (cog) button → Status → Network status.</li>
+              <li>Open <code>https://</code> and that address in a browser on the same network, and sign in as admin
+                (a new or factory-reset phone asks you to choose its admin password: keep it).</li>
+              <li>Choose advanced → Voice → Provisioning, paste the Profile Rule above into Profile Rule, and press
+                Submit All Changes.</li>
+              <li>Within a minute the phone fetches its settings and signs in with its extension.</li>
+              <li>A factory reset clears the Profile Rule: paste it again after one.</li>
+            </ol>
+          </details>
+          </> : <>
           {p.rps_status === "registered" && (
             <Message kind="ok">Registered for automatic setup: plug the phone in (a new one, or after a factory reset) and
               it sets itself up. Older models (T41P, T46G) may not support this: if it doesn&rsquo;t, set it up by hand, below.</Message>
@@ -128,12 +147,13 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
             <Copy label="User" value="admin" />
             <Copy label="Password" value={p.admin_password} />
           </div>
+          </>}
           {a.show}
           <div className="buttons">
             <Button kind="secondary" onClick={() => setMode(mode === "change" ? null : "change")}>Change</Button>
             <Button kind="secondary" busy={a.busy} onClick={showConfig}>{mode === "config" ? "Hide settings" : "View settings"}</Button>
             <Button kind="secondary" busy={a.busy} onClick={newPassword}>New password</Button>
-            {data.rps && p.rps_status !== "registered" && (
+            {data.rps && p.make !== "cisco" && p.rps_status !== "registered" && (
               <Button kind="secondary" busy={a.busy} onClick={async () => {
                 const r = await a.run(() => post(`/desk-phones/${p.mac}/rps`),
                   (x) => x.registered ? "Registered for automatic setup." : "Still not registered: see the note above.");

@@ -88,9 +88,16 @@ from pbx import (PBX_DB_PATH, PROVISION_BASE_URL, PUBLIC_HOST, PUBLIC_PORT, _cli
 
 router = APIRouter(prefix="/api/pbx")
 public_router = APIRouter(prefix="/prov/yealink")
+cisco_public_router = APIRouter(prefix="/prov/cisco")
 
 MAC_RE = re.compile(r"^[0-9a-f]{12}$")
-MODELS = ["T41P", "T46G", "T31P", "T31G", "T33G", "T34W", "T43U", "T44U", "T46U", "T48U", "T53", "T53W", "T54W", "T57W", "T58W"]
+YEALINK_MODELS = ["T41P", "T46G", "T31P", "T31G", "T33G", "T34W", "T43U", "T44U", "T46U", "T48U", "T53", "T53W", "T54W",
+                  "T57W", "T58W"]
+# Cisco 6800 series with Multiplatform (MPP / 3PCC) firmware, and their line keys. Checked on a CP-6861 on
+# sip68xx 12.0.7 MPP: the element names, values and busy-lamp format below are the ones it took.
+CISCO_LINE_KEYS = {"CP-6821": 2, "CP-6841": 4, "CP-6851": 4, "CP-6861": 4}
+MODELS = YEALINK_MODELS + list(CISCO_LINE_KEYS)
+CISCO_AGENT_RE = re.compile(r"^Cisco-(CP-\w+?)(?:-3PCC)?/(\d{1,4}(?:\.\d{1,4}){1,4})\b")
 REPEAT_MINUTES = 60
 VOICEMAIL_NUMBER = "*97"
 MAX_LINE_KEYS = 27  # a T46G/T46U/T54W's 27 (3 pages of 9 or 10); more models have fewer
@@ -122,10 +129,21 @@ def _pretty(mac: str) -> str:
     return ":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper()
 
 
+def is_cisco(model: str) -> bool:
+    return (model or "").upper().startswith("CP-")
+
+
 def agent_firmware(agent: Optional[str]):
-    """(model, version) from a Yealink's user agent, or (None, None)."""
+    """(model, version) from a Yealink's user agent, or (None, None). (Only Yealinks get firmware from here.)"""
     m = AGENT_RE.match(agent or "")
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def agent_version(agent: Optional[str]):
+    """What a phone of either make says it runs, for showing: a Yealink's, or a Cisco's
+    ("Cisco-CP-6861-3PCC/12.0.7 (345da871ceea)" -> 12.0.7)."""
+    m = CISCO_AGENT_RE.match(agent or "")
+    return m.group(2) if m else agent_firmware(agent)[1]
 
 
 def firmware_target(conn, model: str):
@@ -244,17 +262,22 @@ def _phonebook_lines(conn, phone, e) -> list:
     return lines + [""]
 
 
+def _blf_targets(conn, own: str, tenant: int) -> list:
+    """The extensions a phone gets busy lamps for: on a site, only its own site's and those on no site (so Pick Up
+    on a key never takes another office's call); on no site, every extension. Not its own."""
+    me = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?", (own, tenant)).fetchone()
+    site = me["site_id"] if me else None
+    return list(conn.execute("SELECT ext, name FROM extensions WHERE enabled = 1 AND ext != ? AND tenant_id = ? "
+                             "AND (? IS NULL OR site_id IS NULL OR site_id = ?) ORDER BY ext", (own, tenant, site, site)))
+
+
 def _line_keys(conn, own: str, tenant: int) -> list:
     """Busy lamps for the other extensions: lit while that one is on a
     call, flashing while it rings; pressing it calls it, or answers it
     while it rings. On a site, only its own site's extensions and those on
     no site: so Pick Up on a key never takes another office's call (**<ext>
     dialled on purpose still can). On no site, every extension."""
-    me = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?", (own, tenant)).fetchone()
-    site = me["site_id"] if me else None
-    others = [r for r in conn.execute("SELECT ext, name FROM extensions WHERE enabled = 1 AND ext != ? AND tenant_id = ? "
-                                      "AND (? IS NULL OR site_id IS NULL OR site_id = ?) ORDER BY ext",
-                                      (own, tenant, site, site))][:MAX_LINE_KEYS - 1]
+    others = _blf_targets(conn, own, tenant)[:MAX_LINE_KEYS - 1]
     lines = ["features.pickup.blf_visual_enable = 1",
              # its Pick Up for a ringing busy lamp: ** and the extension (pbx.py's **<ext>)
              f"features.pickup.direct_pickup_code = {PICKUP_PREFIX}", ""]
@@ -269,6 +292,81 @@ def _line_keys(conn, own: str, tenant: int) -> list:
     for n in range(len(others) + 2, MAX_LINE_KEYS + 1):
         lines += [f"linekey.{n}.type = 0", f"linekey.{n}.value = ", f"linekey.{n}.label = "]
     return lines + [""]
+
+
+# -- Cisco (6800 series, Multiplatform firmware) -------------------------------------------------------------
+# A <flat-profile> whose elements are the phone's own setting names (spaces to underscores, _N_ for a line or
+# key), as its web page shows them; the CP-6861 ignores names it doesn't know, so every one here was checked on it.
+# Built with ElementTree: an extension's name (from Microsoft 365) with & or < can't break the file.
+# Not for Cisco (yet): firmware upgrades and the company directory (both Yealink formats here); the phone's
+# admin password stays the one set on it.
+
+def _cisco_codes() -> dict:
+    """The phone's own feature codes. It handles forwarding and do-not-disturb codes itself (never telling the
+    server), so those are cleared and the digits go to gwphones like any other number; pickup becomes gwphones'
+    ** (a ringing busy-lamp key dials **<ext>) and *8 (any ringing extension); *97 and *98 stay voicemail."""
+    cleared = ["Cfwd_All_Act_Code", "Cfwd_All_Deact_Code", "Cfwd_Busy_Act_Code", "Cfwd_Busy_Deact_Code",
+               "Cfwd_No_Ans_Act_Code", "Cfwd_No_Ans_Deact_Code", "DND_Act_Code", "DND_Deact_Code"]
+    return {**{k: "" for k in cleared}, "Call_Pickup_Code": PICKUP_PREFIX, "Group_Call_Pickup_Code": "*8"}
+
+
+def build_cisco(conn, phone) -> str:
+    """The phone's <mac>.xml. An extension that's gone or turned off is sent unregistered, which logs it out."""
+    import xml.etree.ElementTree as ET
+    root = ET.Element("flat-profile")
+
+    def put(name, value):
+        ET.SubElement(root, name).text = str(value)
+
+    keys = CISCO_LINE_KEYS.get((phone["model"] or "").upper(), 4)
+    put("Profile_Rule", cisco_profile_rule(phone))  # the same again: it keeps its address and login
+    put("Resync_Periodic", REPEAT_MINUTES * 60)
+    put("Resync_On_Reset", "Yes")
+    # Ireland: GMT, summer time from the last Sunday of March 01:00 to the last Sunday of October 02:00
+    put("Time_Zone", "GMT")
+    put("Daylight_Saving_Time_Enable", "Yes")
+    put("Daylight_Saving_Time_Rule", "start=3/-1/7/1;end=10/-1/7/2;save=1")
+    put("Primary_NTP_Server", "pool.ntp.org")
+    put("Voice_Mail_Number", VOICEMAIL_NUMBER)
+    for name, value in _cisco_codes().items():
+        put(name, value)
+    e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?",
+                     (phone["ext"], phone["tenant_id"])).fetchone()
+    for n in range(2, 5):  # one line, the phone's own; its other three lines off
+        put(f"Line_Enable_{n}_", "No")
+    if not e or not e["enabled"]:
+        for name, value in (("Line_Enable_1_", "No"), ("Register_1_", "No"), ("User_ID_1_", ""), ("Password_1_", ""),
+                            ("Auth_ID_1_", ""), ("Proxy_1_", ""), ("Station_Display_Name", "")):
+            put(name, value)
+        return _cisco_xml(root)
+    name = re.sub(r"[\r\n]", " ", e["name"])
+    login = tenant_names(conn, phone["tenant_id"]).login(e["ext"])
+    host = sip_host_for(phone["tenant_id"])
+    for key, value in (("Station_Display_Name", name), ("Line_Enable_1_", "Yes"), ("Display_Name_1_", name),
+                       ("User_ID_1_", login), ("Auth_ID_1_", login), ("Password_1_", e["password"]),
+                       ("Proxy_1_", f"{host}:{PUBLIC_PORT}"), ("Register_1_", "Yes"), ("Register_Expires_1_", 300),
+                       ("Use_DNS_SRV_1_", "No"), ("SIP_Transport_1_", "TLS"), ("TLS_Name_Validate_1_", "Yes"),
+                       ("Secure_Call_Option_1_", "Required"),  # SRTP, compulsory as for the apps and the Yealinks
+                       ("Extension_1_", "1"), ("Short_Name_1_", name), ("Extended_Function_1_", "")):
+        put(key, value)
+    targets = _blf_targets(conn, e["ext"], phone["tenant_id"])[:keys - 1]
+    for n, r in enumerate(targets, start=2):
+        label = f"{r['ext']} {re.sub(r'[;=]', ' ', re.sub(r'[\r\n]', ' ', r['name']))}"[:40]
+        put(f"Extension_{n}_", "Disabled")
+        put(f"Short_Name_{n}_", label)
+        # busy lamp + speed dial + call pickup, as the CP-6861 took it
+        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@{host};nme={label}")
+    for n in range(len(targets) + 2, keys + 1):  # the rest cleared, so a removed extension's key goes
+        put(f"Extension_{n}_", "Disabled")
+        put(f"Short_Name_{n}_", "")
+        put(f"Extended_Function_{n}_", "")
+    return _cisco_xml(root)
+
+
+def _cisco_xml(root) -> str:
+    import xml.etree.ElementTree as ET
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
 
 
 def _too_many(ip: str) -> bool:
@@ -305,11 +403,22 @@ def _credentials(request: Request):
 
 @public_router.get("/{filename}")
 def prov_yealink(filename: str, request: Request):
+    return _serve(filename, request, "cfg")
+
+
+@cisco_public_router.get("/{filename}")
+def prov_cisco(filename: str, request: Request):
+    return _serve(filename, request, "xml")
+
+
+def _serve(filename: str, request: Request, ext: str):
+    """A phone's own file: <mac>.cfg for a Yealink, <mac>.xml for a Cisco (each make only its own), with that
+    phone's credentials (HTTP Basic, asked for with a 401)."""
     ip = _client_ip(request)
     if _too_many(ip):
         return Response("Too many attempts. Try again later.", status_code=429, media_type="text/plain",
                         headers={**_NO_STORE, "Retry-After": str(FAILURE_WINDOW)})
-    m = re.fullmatch(r"([0-9a-f]{12})\.cfg", filename.lower())
+    m = re.fullmatch(rf"([0-9a-f]{{12}})\.{ext}", filename.lower())
     if not m:
         return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
     creds = _credentials(request)
@@ -324,11 +433,18 @@ def prov_yealink(filename: str, request: Request):
                 or _host_refused(conn, request, phone["tenant_id"]):
             changes_log.info(f"Desk phone config for {_pretty(m.group(1))} refused from {ip}: wrong credentials")
             return _challenge(ip)
+        if is_cisco(phone["model"]) != (ext == "xml"):  # the other make's file: nothing there
+            return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
         agent = request.headers.get("user-agent", "")[:160]
         conn.execute("UPDATE desk_phones SET last_fetch_at = ?, last_fetch_ip = ?, last_fetch_agent = ? WHERE mac = ?",
                      (_now(), ip, agent, phone["mac"]))
-        body = build_config(conn, phone, agent, fetching=True)
+        body = build_cisco(conn, phone) if ext == "xml" else build_config(conn, phone, agent, fetching=True)
         conn.commit()
+    if ext == "xml":
+        if phone["last_fetch_ip"] != ip:
+            changes_log.info(f"Desk phone {_pretty(phone['mac'])} (Cisco, tenant {phone['tenant_id']}, ext {phone['ext']}) "
+                             f"fetched its config from {ip} ({agent or 'no user agent'})")
+        return Response(body, media_type="text/xml", headers=_NO_STORE)
     was, now = agent_firmware(phone["last_fetch_agent"])[1], agent_firmware(agent)[1]
     if was and now and was != now:
         changes_log.info(f"Desk phone {_pretty(phone['mac'])} firmware {was} -> {now}")
@@ -368,14 +484,21 @@ def _ext_free(conn, ext: str, mac: str = ""):
                                  "Give each desk phone its own extension.")
 
 
-def server_url(tenant: int) -> str:
-    """Where the tenant's phones fetch their file."""
+def server_url(tenant: int, make: str = "yealink") -> str:
+    """Where the tenant's phones (of that make) fetch their file."""
     if not DESKPHONE_BASE_URL:
         return ""
     host = sip_host_for(tenant)
     if host and host != PUBLIC_HOST:
-        return f"https://{host}/prov/yealink/"
-    return f"{DESKPHONE_BASE_URL}/prov/yealink/"
+        return f"https://{host}/prov/{make}/"
+    return f"{DESKPHONE_BASE_URL}/prov/{make}/"
+
+
+def cisco_profile_rule(phone) -> str:
+    """What goes in a Cisco's Voice > Provisioning > Profile Rule: its address, and its login (the phone answers the
+    401 with these, as checked on the CP-6861)."""
+    base = server_url(phone["tenant_id"], "cisco")
+    return f"[--uid {phone['mac']} --pwd {phone['prov_pass']}]{base}{phone['mac']}.xml" if base else ""
 
 
 def _host_refused(conn, request: Request, tenant: int) -> bool:
@@ -393,7 +516,7 @@ def rps_sync(mac: str) -> dict:
         return {"status": "", "detail": ""}
     with get_db() as conn:
         phone = conn.execute("SELECT * FROM desk_phones WHERE mac = ?", (mac,)).fetchone()
-        if not phone:
+        if not phone or is_cisco(phone["model"]):  # Yealink's service: never a Cisco
             return {"status": "", "detail": ""}
         code = tenant_names(conn, phone["tenant_id"]).code
     rps_id, status, detail = None, "registered", ""
@@ -424,12 +547,15 @@ def _rps_note(result: dict) -> str:
 
 
 def _row(r, conn=None) -> dict:
-    model, version = agent_firmware(r["last_fetch_agent"])
-    fw, stuck = firmware_due(conn, r, r["last_fetch_agent"]) if conn is not None else (None, False)
-    return {"firmware": version, "upgrade_to": fw["version"] if fw else None, "upgrade_stuck": stuck,
+    cisco = is_cisco(r["model"])
+    fw, stuck = firmware_due(conn, r, r["last_fetch_agent"]) if conn is not None and not cisco else (None, False)
+    return {"firmware": agent_version(r["last_fetch_agent"]), "upgrade_to": fw["version"] if fw else None,
+            "upgrade_stuck": stuck, "make": "cisco" if cisco else "yealink",
+            # a Cisco's line for Voice > Provisioning > Profile Rule; its admin password is the one set on it
+            "profile_rule": cisco_profile_rule(r) if cisco else "",
             "rps_status": r["rps_status"], "rps_detail": r["rps_detail"], "rps_at": r["rps_at"],
             "mac": r["mac"], "mac_pretty": _pretty(r["mac"]), "ext": r["ext"], "model": r["model"],
-            "username": r["mac"], "password": r["prov_pass"], "admin_password": r["admin_pass"],
+            "username": r["mac"], "password": r["prov_pass"], "admin_password": "" if cisco else r["admin_pass"],
             "created_at": r["created_at"], "last_fetch_at": r["last_fetch_at"], "last_fetch_ip": r["last_fetch_ip"],
             "last_fetch_agent": r["last_fetch_agent"]}
 
@@ -462,6 +588,10 @@ def api_add_desk_phone(req: DeskPhoneRequest):
                       current_tenant()))
         conn.commit()
     changes_log.info(f"Added desk phone {_pretty(mac)} for extension {ext}")
+    if is_cisco(req.model):
+        return {"ok": True, "rps": {"status": "", "detail": ""},
+                "message": f"Phone {_pretty(mac)} added. On its web page (Voice > Provisioning), set Profile Rule to the "
+                           "line shown for it here, then Submit All Changes."}
     result = rps_sync(mac)
     return {"ok": True, "rps": result,
             "message": f"Phone {_pretty(mac)} added." + (_rps_note(result) or " Set it up on its web page (Auto Provision).")}
@@ -490,6 +620,12 @@ def api_desk_phone_password(mac: str):
             raise HTTPException(404, "Phone not found.")
         conn.commit()
     changes_log.info(f"New provisioning password for desk phone {_pretty(mac)}")
+    with get_db() as conn:
+        model = conn.execute("SELECT model FROM desk_phones WHERE mac = ?", (mac,)).fetchone()["model"]
+    if is_cisco(model):
+        return {"ok": True, "rps": {"status": "", "detail": ""},
+                "message": "New password made: put the new Profile Rule line on the phone's web page (Voice > "
+                           "Provisioning), then Submit All Changes. Until then it can't fetch its settings."}
     result = rps_sync(mac)
     if result["status"] == "registered":
         return {"ok": True, "rps": result, "message": "New password made, and Yealink RPS has it: factory-reset the "
@@ -508,6 +644,9 @@ def api_desk_phone_rps(mac: str):
             raise HTTPException(404, "Phone not found.")
     if not rps.ready():
         raise HTTPException(400, "Automatic setup (Yealink RPS) isn't switched on for this system.")
+    with get_db() as conn:
+        if is_cisco(conn.execute("SELECT model FROM desk_phones WHERE mac = ?", (mac,)).fetchone()["model"]):
+            raise HTTPException(400, "Yealink RPS is for Yealink phones: a Cisco is set up with its Profile Rule.")
     result = rps_sync(mac)
     return {"ok": True, "registered": result["status"] == "registered", "rps": result,
             "message": "Registered in Yealink RPS." if result["status"] == "registered" else result["detail"]}
@@ -557,6 +696,13 @@ def api_desk_phone_config(mac: str):
                              (mac, current_tenant())).fetchone()
         if not phone:
             raise HTTPException(404, "Phone not found.")
+        if is_cisco(phone["model"]):
+            body = build_cisco(conn, phone)
+    if is_cisco(phone["model"]):
+        body = re.sub(r"<Password_1_>[^<]*</Password_1_>", "<Password_1_>********</Password_1_>", body)
+        body = re.sub(r"--pwd [^\]]+\]", "--pwd ********]", body)
+        return Response(body, media_type="text/xml", headers=_NO_STORE)
+    with get_db() as conn:
         body = build_config(conn, phone, phone["last_fetch_agent"])
     body = re.sub(r"^(account\.1\.password = ).*$", r"\1********", body, flags=re.M)
     body = re.sub(r"^(static\.firmware\.url = \w+://)[^@/]+@", r"\1********@", body, flags=re.M)

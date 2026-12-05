@@ -1048,8 +1048,8 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
               const rows = [
                 <tr key={p.mac}>
                   <td><code>{p.mac_pretty}</code>
-                    {data.rps && p.rps_status === "registered" && <div className="pbx-hint">In RPS</div>}
-                    {data.rps && p.rps_status && p.rps_status !== "registered" && (
+                    {data.rps && p.make !== "cisco" && p.rps_status === "registered" && <div className="pbx-hint">In RPS</div>}
+                    {data.rps && p.make !== "cisco" && p.rps_status && p.rps_status !== "registered" && (
                       <div className="pbx-warning" title={p.rps_detail}>Not in RPS: {p.rps_detail}</div>)}</td>
                   <td>{p.model || "—"}
                     {p.firmware && <div className="pbx-hint">{p.firmware}{p.upgrade_to ? ` → ${p.upgrade_to}` : ""}
@@ -1083,9 +1083,9 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                       className="ticket-action-btn"
                       disabled={busy}
                       onClick={() => window.confirm(`Make a new provisioning password for ${p.mac_pretty}? The phone can't fetch changes until it has the new one${data.rps ? " (RPS is updated: factory-reset the phone)" : " (enter it on the phone)"}.`) &&
-                        act("POST", `/desk-phones/${p.mac}/new-password`, null, data.rps ? "New password made and sent to RPS: factory-reset the phone." : "New password made: enter it on the phone.")}
+                        act("POST", `/desk-phones/${p.mac}/new-password`, null, p.make === "cisco" ? "New password made: put the new Profile Rule on the phone." : data.rps ? "New password made and sent to RPS: factory-reset the phone." : "New password made: enter it on the phone.")}
                     >New password</button>
-                    {data.rps && p.rps_status !== "registered" && (
+                    {data.rps && p.make !== "cisco" && p.rps_status !== "registered" && (
                       <button className="ticket-action-btn" disabled={busy}
                         onClick={() => act("POST", `/desk-phones/${p.mac}/rps`, null, "Synced with RPS (see its status in the list).")}>Sync with RPS</button>
                     )}
@@ -1102,6 +1102,13 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                 rows.push(
                   <tr key={`${p.mac}-rps`}>
                     <td colSpan={5} className="ticket-action-panel">
+                      {p.make === "cisco" ? <>
+                      <div className="ticket-action-label">On the Cisco's web page (sign in as admin → advanced → Voice → Provisioning → Configuration Profile):</div>
+                      <CopyField label="Profile Rule" value={p.profile_rule} />
+                      <p className="pbx-hint">Paste it into Profile Rule and press Submit All Changes: the phone fetches its settings within a minute
+                        (or open https://&lt;phone IP&gt;/admin/resync). A factory reset clears it, so paste it again after one. Its web page keeps the
+                        admin password set on the phone. Not for Cisco yet: firmware upgrades and the company directory.</p>
+                      </> : <>
                       <div className="ticket-action-label">On the phone's web page (Settings → Auto Provision){data.rps ? "" : ", or in Yealink RPS for MAC " + p.mac_pretty}:</div>
                       <CopyField label="Server URL" value={data.server_url} />
                       <CopyField label="Username" value={p.username} />
@@ -1111,6 +1118,7 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                       <CopyField label="Password" value={p.admin_password} />
                       <p className="pbx-hint">On the phone: enter the URL, username and password, Confirm, then Autoprovision Now. A factory reset clears them, so enter them again
                         after one.</p>
+                      </>}
                     </td>
                   </tr>
                 );

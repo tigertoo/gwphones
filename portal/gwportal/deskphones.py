@@ -1,4 +1,4 @@
-"""Desk phones (Yealink): a tenant's admins add their own phones, move
+"""Desk phones (Yealink, and Cisco 6800 MPP): a tenant's admins add their own phones, move
 them between extensions, and see what to enter on the phone. Admins only,
 on a router that checks it itself, as in routing.py.
 
@@ -23,7 +23,8 @@ from .routing import admin
 router = APIRouter(prefix="/api", dependencies=[Depends(admin)])
 
 PHONE_KEYS = ("mac", "mac_pretty", "ext", "model", "username", "password", "admin_password", "created_at",
-              "last_fetch_at", "last_fetch_agent", "firmware", "upgrade_to", "upgrade_stuck", "rps_status", "rps_detail")
+              "last_fetch_at", "last_fetch_agent", "firmware", "upgrade_to", "upgrade_stuck", "rps_status", "rps_detail",
+              "make", "profile_rule")
 
 
 def _mac(value: str) -> str:

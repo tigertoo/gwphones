@@ -1475,6 +1475,28 @@ to another extension in the console without a new password; it picks it
 up at its next fetch. If it then shows "No service", see the cipher list
 in the PBX certificate section.
 
+### Cisco desk phones (6800 series, Multiplatform firmware)
+
+The CP-6821, 6841, 6851 and 6861 with MPP (3PCC) firmware are added like a
+Yealink (model `CP-6861` etc.), and fetch `/prov/cisco/<mac>.xml` with the
+same per-phone credentials (HTTP Basic, after a 401). Checked on a CP-6861
+on sip68xx 12.0.7 MPP. There's no RPS for them: on the phone's web page
+(sign in as admin, advanced, Voice, Provisioning) paste the phone's
+**Profile Rule** from the console or portal,
+`[--uid <mac> --pwd <password>]https://<host>/prov/cisco/<mac>.xml`, and
+Submit All Changes; a factory reset clears it.
+
+The file is a `<flat-profile>` of the phone's own setting names (spaces to
+underscores, `_N_` for a line or key; the phone silently ignores names it
+doesn't know, so each one was checked on the phone): line 1 is the
+extension over TLS with SRTP required, the other lines are off, and the
+other line keys are busy lamps (`fnc=blf+sd+cp`) for the same extensions a
+Yealink gets. The phone's own forwarding and do-not-disturb codes are
+cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
+for any ringing extension); `*97`/`*98` stay voicemail. Not for Cisco yet:
+firmware upgrades and the company directory; the phone keeps the admin
+password set on it at first start.
+
 ### Alert calls (`backend/alerts.py`)
 
 Another service on this machine (the pet tracker) can ask for a call to an

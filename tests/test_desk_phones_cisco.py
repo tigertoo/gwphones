@@ -1,0 +1,113 @@
+"""Cisco desk phones (6800 series, Multiplatform firmware): <mac>.xml behind that phone's own credentials, the
+settings names checked on a CP-6861, names that can't break the XML, never Yealink RPS."""
+import xml.etree.ElementTree as ET
+
+import pytest
+from fastapi.testclient import TestClient
+
+from test_desk_phones import basic
+from test_portal_caller import PORTAL, two  # noqa: F401
+
+CISCO, CISCO2, YEALINK = "345da871ceea", "345da871ceeb", "805ec0123456"
+
+
+@pytest.fixture
+def cisco(two, monkeypatch):
+    main, pbx, op, portal, acme = two
+    import deskphones
+    import rps
+    calls = []
+    monkeypatch.setattr(rps, "ready", lambda: True)
+    monkeypatch.setattr(rps, "register", lambda *a, **k: calls.append(a) or "rps-1")
+    acme_op = TestClient(main.app)
+    acme_op.headers.update({"Authorization": "Bearer testtoken", "X-PBX-Tenant": str(acme)})
+    acme_op.cookies.set("pbx_tenant", str(acme))
+    r = op.post("/api/pbx/desk-phones", json={"mac": "34:5D:A8:71:CE:EA", "ext": "201", "model": "CP-6861"})
+    assert r.status_code == 200 and "Profile Rule" in r.json()["message"]
+    assert acme_op.post("/api/pbx/desk-phones", json={"mac": CISCO2, "ext": "202", "model": "CP-6861"}).status_code == 200
+    assert op.post("/api/pbx/desk-phones", json={"mac": YEALINK, "ext": "202", "model": "T46G"}).status_code == 200
+    pw = {r["mac"]: r["prov_pass"] for r in pbx.get_db().execute("SELECT mac, prov_pass FROM desk_phones")}
+    return main, pbx, op, acme_op, acme, pw, calls, deskphones
+
+
+def fetch(main, path, creds=None):
+    return TestClient(main.app).get(path, headers=creds or {})
+
+
+def profile(text):
+    root = ET.fromstring(text)
+    assert root.tag == "flat-profile"
+    return {e.tag: (e.text or "") for e in root}
+
+
+def test_challenge_then_profile(cisco):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    assert fetch(main, f"/prov/cisco/{CISCO}.xml").status_code == 401
+    r = fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO]))
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/xml")
+    p = profile(r.text)
+    ext = pbx.get_db().execute("SELECT * FROM extensions WHERE tenant_id = 1 AND ext = '201'").fetchone()
+    assert p["User_ID_1_"] == "201" and p["Auth_ID_1_"] == "201" and p["Password_1_"] == ext["password"]
+    assert p["SIP_Transport_1_"] == "TLS" and p["Secure_Call_Option_1_"] == "Required" and p["Register_1_"] == "Yes"
+    assert p["Profile_Rule"] == f"[--uid {CISCO} --pwd {pw[CISCO]}]" + deskphones.server_url(1, "cisco") + f"{CISCO}.xml"
+    assert p["Time_Zone"] == "GMT" and p["Voice_Mail_Number"] == "*97"
+    # the phone's own forwarding / DND codes cleared (the server does them), pickup as gwphones'
+    assert p["Cfwd_All_Act_Code"] == "" and p["DND_Act_Code"] == "" and p["Call_Pickup_Code"] == "**"
+    assert p["Group_Call_Pickup_Code"] == "*8"
+    # busy lamps for the main tenant's other extensions, as many as the 6861's 4 keys allow
+    assert p["Extended_Function_2_"].startswith("fnc=blf+sd+cp;sub=202@") and "sub=203@" in p["Extended_Function_3_"]
+    assert p["Extension_2_"] == "Disabled" and p["Extended_Function_4_"] == ""
+    assert "Extended_Function_5_" not in p
+    assert p["Line_Enable_2_"] == "No"
+
+
+def test_each_make_its_own_file_and_its_own_credentials(cisco):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    assert fetch(main, f"/prov/yealink/{CISCO}.cfg", basic(CISCO, pw[CISCO])).status_code == 404
+    assert fetch(main, f"/prov/cisco/{YEALINK}.xml", basic(YEALINK, pw[YEALINK])).status_code == 404
+    assert fetch(main, f"/prov/cisco/{CISCO2}.xml", basic(CISCO, pw[CISCO])).status_code == 401
+    assert fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, "wrong")).status_code == 401
+    deskphones._failures.clear()
+
+
+def test_tenant_phone_and_names_that_could_break_xml(cisco):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    with pbx.get_db() as conn:
+        conn.execute("UPDATE extensions SET name = ? WHERE tenant_id = ? AND ext = '201'", ("O'Brien & <Sons>; a=b", acme))
+        conn.execute("UPDATE extensions SET name = ? WHERE tenant_id = ? AND ext = '202'", ('Mary "Desk" & Co', acme))
+        conn.commit()
+    p = profile(fetch(main, f"/prov/cisco/{CISCO2}.xml", basic(CISCO2, pw[CISCO2])).text)  # still well-formed XML
+    code = pbx.tenant_names(pbx.get_db(), acme).code
+    assert p["User_ID_1_"] == f"{code}202" and p["Display_Name_1_"] == 'Mary "Desk" & Co'
+    assert p["Short_Name_2_"].startswith("201 O'Brien & <Sons>") and ";" not in p["Short_Name_2_"]
+    assert "sub=201@" in p["Extended_Function_2_"] and "203" not in p["Extended_Function_3_"]
+
+
+def test_never_yealink_rps_and_the_dashboard(cisco):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    assert [c[0] for c in calls] == [YEALINK]  # only the Yealink went to RPS
+    rows = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}
+    c = rows[CISCO]
+    assert c["make"] == "cisco" and c["profile_rule"].startswith(f"[--uid {CISCO} --pwd ") and c["admin_password"] == ""
+    assert rows[YEALINK]["make"] == "yealink" and rows[YEALINK]["profile_rule"] == ""
+    assert "CP-6861" in op.get("/api/pbx/desk-phones").json()["models"]
+    assert op.post(f"/api/pbx/desk-phones/{CISCO}/rps").status_code == 400
+    msg = op.post(f"/api/pbx/desk-phones/{CISCO}/new-password").json()["message"]
+    assert "Profile Rule" in msg and [c[0] for c in calls] == [YEALINK]
+    # it records what it runs, from its user agent
+    fetch(main, f"/prov/cisco/{CISCO}.xml", {**basic(CISCO, pbx.get_db().execute(
+        "SELECT prov_pass FROM desk_phones WHERE mac = ?", (CISCO,)).fetchone()[0]),
+        "User-Agent": f"Cisco-CP-6861-3PCC/12.0.7 ({CISCO})"})
+    assert {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}[CISCO]["firmware"] == "12.0.7"
+    # the preview hides the passwords
+    preview = op.get(f"/api/pbx/desk-phones/{CISCO}/config.cfg").text
+    assert "<Password_1_>********</Password_1_>" in preview and "--pwd ********]" in preview
+
+
+def test_extension_off_logs_it_out(cisco):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    with pbx.get_db() as conn:
+        conn.execute("UPDATE extensions SET enabled = 0 WHERE tenant_id = 1 AND ext = '201'")
+        conn.commit()
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    assert p["Register_1_"] == "No" and p["Password_1_"] == "" and p["Line_Enable_1_"] == "No"
