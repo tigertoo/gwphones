@@ -298,8 +298,8 @@ def _line_keys(conn, own: str, tenant: int) -> list:
 # A <flat-profile> whose elements are the phone's own setting names (spaces to underscores, _N_ for a line or
 # key), as its web page shows them; the CP-6861 ignores names it doesn't know, so every one here was checked on it.
 # Built with ElementTree: an extension's name (from Microsoft 365) with & or < can't break the file.
-# Not for Cisco (yet): firmware upgrades and the company directory (both Yealink formats here); the phone's
-# admin password stays the one set on it.
+# Not for Cisco (yet): firmware upgrades (to build when a newer 68xx release can be tested). Its web-page admin
+# password is gwphones' own, as for a Yealink (Admin_Password, one its firmware's rules accept).
 
 def _cisco_codes() -> dict:
     """The phone's own feature codes. It handles forwarding and do-not-disturb codes itself (never telling the
@@ -320,6 +320,9 @@ def build_cisco(conn, phone) -> str:
 
     keys = CISCO_LINE_KEYS.get((phone["model"] or "").upper(), 4)
     put("Profile_Rule", cisco_profile_rule(phone))  # the same again: it keeps its address and login
+    # its web page's admin password, gwphones' own (shown in the console and the portal), as for a Yealink
+    if _cisco_password_ok(phone["admin_pass"]):
+        put("Admin_Password", phone["admin_pass"])
     put("Resync_Periodic", REPEAT_MINUTES * 60)
     put("Resync_On_Reset", "Yes")
     # Ireland: GMT, summer time from the last Sunday of March 01:00 to the last Sunday of October 02:00
@@ -448,6 +451,9 @@ def _serve(filename: str, request: Request, ext: str):
         agent = request.headers.get("user-agent", "")[:160]
         conn.execute("UPDATE desk_phones SET last_fetch_at = ?, last_fetch_ip = ?, last_fetch_agent = ? WHERE mac = ?",
                      (_now(), ip, agent, phone["mac"]))
+        if ext == "xml" and not _cisco_password_ok(phone["admin_pass"]):  # one made for a Yealink: a Cisco's own
+            conn.execute("UPDATE desk_phones SET admin_pass = ? WHERE mac = ?", (cisco_admin_password(), phone["mac"]))
+            phone = conn.execute("SELECT * FROM desk_phones WHERE mac = ?", (phone["mac"],)).fetchone()
         body = build_cisco(conn, phone) if ext == "xml" else build_config(conn, phone, agent, fetching=True)
         conn.commit()
     if ext == "xml":
@@ -502,6 +508,33 @@ def server_url(tenant: int, make: str = "yealink") -> str:
     if host and host != PUBLIC_HOST:
         return f"https://{host}/prov/{make}/"
     return f"{DESKPHONE_BASE_URL}/prov/{make}/"
+
+
+CISCO_SYMBOLS = "!#%+-=?@^_"  # none of them special in XML or the profile
+
+
+def cisco_admin_password() -> str:
+    """A web-page password a Cisco takes: its firmware wants upper and lower case, a digit and a symbol."""
+    import string
+    rest = [secrets.choice(string.ascii_letters + string.digits + CISCO_SYMBOLS) for _ in range(12)]
+    pw = [secrets.choice(string.ascii_uppercase), secrets.choice(string.ascii_lowercase),
+          secrets.choice(string.digits), secrets.choice(CISCO_SYMBOLS)] + rest
+    secrets.SystemRandom().shuffle(pw)
+    return "".join(pw)
+
+
+def _cisco_password_ok(pw: str) -> bool:
+    return (len(pw or "") >= 12 and any(c.isupper() for c in pw) and any(c.islower() for c in pw)
+            and any(c.isdigit() for c in pw) and any(c in CISCO_SYMBOLS for c in pw))
+
+
+def _cisco_passwords(conn, tenant=None):
+    """Gives every Cisco (of the tenant) a password its firmware takes, in place of one made for a Yealink."""
+    for r in conn.execute("SELECT mac, model, admin_pass FROM desk_phones" + (" WHERE tenant_id = ?" if tenant else ""),
+                          (tenant,) if tenant else ()).fetchall():
+        if is_cisco(r["model"]) and not _cisco_password_ok(r["admin_pass"]):
+            conn.execute("UPDATE desk_phones SET admin_pass = ? WHERE mac = ?", (cisco_admin_password(), r["mac"]))
+    conn.commit()
 
 
 def cisco_profile_rule(phone) -> str:
@@ -565,14 +598,15 @@ def _row(r, conn=None) -> dict:
             "profile_rule": cisco_profile_rule(r) if cisco else "",
             "rps_status": r["rps_status"], "rps_detail": r["rps_detail"], "rps_at": r["rps_at"],
             "mac": r["mac"], "mac_pretty": _pretty(r["mac"]), "ext": r["ext"], "model": r["model"],
-            "username": r["mac"], "password": r["prov_pass"], "admin_password": "" if cisco else r["admin_pass"],
+            "username": r["mac"], "password": r["prov_pass"], "admin_password": r["admin_pass"],
             "created_at": r["created_at"], "last_fetch_at": r["last_fetch_at"], "last_fetch_ip": r["last_fetch_ip"],
             "last_fetch_agent": r["last_fetch_agent"]}
 
 
 @router.get("/desk-phones")
 def api_desk_phones():
-    with get_db() as conn:
+    with _lock, get_db() as conn:
+        _cisco_passwords(conn, current_tenant())
         phones = [_row(r, conn) for r in conn.execute("SELECT * FROM desk_phones WHERE tenant_id = ? ORDER BY ext, mac",
                                                  (current_tenant(),))]
     return {"phones": phones, "models": MODELS, "repeat_minutes": REPEAT_MINUTES,
@@ -594,7 +628,8 @@ def api_add_desk_phone(req: DeskPhoneRequest):
             raise HTTPException(409, f"Phone {_pretty(mac)} can't be added. Check the MAC, or contact support.")
         conn.execute("INSERT INTO desk_phones (mac, ext, model, prov_pass, admin_pass, created_at, tenant_id) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (mac, ext, req.model.strip()[:20], secrets.token_urlsafe(18), secrets.token_urlsafe(9), _now(),
+                     (mac, ext, req.model.strip()[:20], secrets.token_urlsafe(18),
+                      cisco_admin_password() if is_cisco(req.model) else secrets.token_urlsafe(9), _now(),
                       current_tenant()))
         conn.commit()
     changes_log.info(f"Added desk phone {_pretty(mac)} for extension {ext}")
@@ -613,6 +648,8 @@ def api_update_desk_phone(mac: str, req: DeskPhoneRequest):
     with _lock, get_db() as conn:
         ext = _ext_exists(conn, req.ext.strip())
         _ext_free(conn, ext, mac)
+        if is_cisco(req.model):
+            _cisco_passwords(conn, current_tenant())
         if conn.execute("UPDATE desk_phones SET ext = ?, model = ? WHERE mac = ? AND tenant_id = ?",
                         (ext, req.model.strip()[:20], mac, current_tenant())).rowcount == 0:
             raise HTTPException(404, "Phone not found.")
@@ -711,6 +748,7 @@ def api_desk_phone_config(mac: str):
     if is_cisco(phone["model"]):
         body = re.sub(r"<Password_1_>[^<]*</Password_1_>", "<Password_1_>********</Password_1_>", body)
         body = re.sub(r"--pwd [^\]]+\]", "--pwd ********]", body)
+        body = re.sub(r"<Admin_Password>[^<]*</Admin_Password>", "<Admin_Password>********</Admin_Password>", body)
         return Response(body, media_type="text/xml", headers=_NO_STORE)
     with get_db() as conn:
         body = build_config(conn, phone, phone["last_fetch_agent"])

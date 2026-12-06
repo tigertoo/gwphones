@@ -112,6 +112,12 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
               <li>A factory reset clears the Profile Rule: paste it again after one.</li>
             </ol>
           </details>
+          <div className="block">
+            <strong>The phone's web page, once it's set up</strong> (this replaces the admin password chosen on the
+              phone at first start; a factory reset brings that prompt back):
+            <Copy label="User" value="admin" />
+            <Copy label="Password" value={p.admin_password} />
+          </div>
           </> : <>
           {p.rps_status === "registered" && (
             <Message kind="ok">Registered for automatic setup: plug the phone in (a new one, or after a factory reset) and

@@ -1106,8 +1106,10 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                       <div className="ticket-action-label">On the Cisco's web page (sign in as admin → advanced → Voice → Provisioning → Configuration Profile):</div>
                       <CopyField label="Profile Rule" value={p.profile_rule} />
                       <p className="pbx-hint">Paste it into Profile Rule and press Submit All Changes: the phone fetches its settings within a minute
-                        (or open https://&lt;phone IP&gt;/admin/resync). A factory reset clears it, so paste it again after one. Its web page keeps the
-                        admin password set on the phone. Not for Cisco yet: firmware upgrades and the company directory.</p>
+                        (or restart the phone). A factory reset clears it, so paste it again after one. Not for Cisco yet: firmware upgrades.</p>
+                      <div className="ticket-action-label">Its web page's login once it has fetched its settings (this replaces the admin password chosen on the phone; a factory reset brings back the first-start prompt):</div>
+                      <CopyField label="User" value="admin" />
+                      <CopyField label="Password" value={p.admin_password} />
                       </> : <>
                       <div className="ticket-action-label">On the phone's web page (Settings → Auto Provision){data.rps ? "" : ", or in Yealink RPS for MAC " + p.mac_pretty}:</div>
                       <CopyField label="Server URL" value={data.server_url} />

@@ -91,7 +91,8 @@ def test_never_yealink_rps_and_the_dashboard(cisco):
     assert [c[0] for c in calls] == [YEALINK]  # only the Yealink went to RPS
     rows = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}
     c = rows[CISCO]
-    assert c["make"] == "cisco" and c["profile_rule"].startswith(f"[--uid {CISCO} --pwd ") and c["admin_password"] == ""
+    assert c["make"] == "cisco" and c["profile_rule"].startswith(f"[--uid {CISCO} --pwd ")
+    assert deskphones._cisco_password_ok(c["admin_password"])  # gwphones' own, shown
     assert rows[YEALINK]["make"] == "yealink" and rows[YEALINK]["profile_rule"] == ""
     assert "CP-6861" in op.get("/api/pbx/desk-phones").json()["models"]
     assert op.post(f"/api/pbx/desk-phones/{CISCO}/rps").status_code == 400
@@ -114,3 +115,24 @@ def test_extension_off_logs_it_out(cisco):
         conn.commit()
     p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
     assert p["Register_1_"] == "No" and p["Password_1_"] == "" and p["Line_Enable_1_"] == "No"
+
+
+def test_admin_password(cisco):
+    """gwphones' own admin password, one the Cisco's rules accept; shown in the console, hidden in the preview."""
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    with pbx.get_db() as conn:  # a Cisco added before: a Yealink-style password
+        conn.execute("UPDATE desk_phones SET admin_pass = 'weakpass' WHERE mac = ?", (CISCO,))
+        conn.commit()
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    stored = pbx.get_db().execute("SELECT admin_pass FROM desk_phones WHERE mac = ?", (CISCO,)).fetchone()[0]
+    assert stored != "weakpass" and deskphones._cisco_password_ok(stored) and p["Admin_Password"] == stored
+    row = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}[CISCO]
+    assert row["admin_password"] == stored
+    assert "<Admin_Password>********</Admin_Password>" in op.get(f"/api/pbx/desk-phones/{CISCO}/config.cfg").text
+    for _ in range(50):  # always upper, lower, digit and symbol
+        assert deskphones._cisco_password_ok(deskphones.cisco_admin_password())
+    # a new Cisco gets one straight away; a Yealink keeps its own kind
+    r = op.post("/api/pbx/desk-phones", json={"mac": "345da871cee1", "ext": "203", "model": "CP-6851"})
+    assert r.status_code == 200
+    assert deskphones._cisco_password_ok(pbx.get_db().execute(
+        "SELECT admin_pass FROM desk_phones WHERE mac = '345da871cee1'").fetchone()[0])
