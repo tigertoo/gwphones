@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { DeskKeys } from "./DeskKeys";
 import { del, get, post, put } from "./api";
 import { Button, Field, Message, useAction } from "./ui";
 
@@ -156,6 +157,7 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
           </>}
           {a.show}
           <div className="buttons">
+            <Button kind="secondary" onClick={() => setMode(mode === "keys" ? null : "keys")}>Keys</Button>
             <Button kind="secondary" onClick={() => setMode(mode === "change" ? null : "change")}>Change</Button>
             <Button kind="secondary" busy={a.busy} onClick={showConfig}>{mode === "config" ? "Hide settings" : "View settings"}</Button>
             <Button kind="secondary" busy={a.busy} onClick={newPassword}>New password</Button>
@@ -169,6 +171,7 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
             <Button kind="danger" onClick={() => setMode(mode === "remove" ? null : "remove")}>Remove</Button>
           </div>
           {mode === "config" && config !== null && <pre className="config small">{config}</pre>}
+          {mode === "keys" && <div className="card"><DeskKeys ext={p.ext} ownName={name(p.ext)} /></div>}
           {mode === "change" && <PhoneEditor data={data} exts={exts} taken={taken} p={p}
             onDone={() => { setMode(null); onChange(); }} onCancel={() => setMode(null)} />}
           {mode === "remove" && (

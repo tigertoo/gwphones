@@ -21,10 +21,11 @@ auto-provisioning guide for T3x/T4x/T5x (firmware 8x); check a new model
 against "view config" before relying on it. The older T41P/T46G (end of
 life, last firmware 8x) use the same names.
 
-Line keys: key 1 is the phone's own line; the next ones are busy lamps
-(BLF) for the other extensions, in order, and the rest up to
-MAX_LINE_KEYS are cleared, so a removed extension's key goes. A phone
-ignores keys it doesn't have (a T41P shows 6 a page).
+Line keys: key 1 is the phone's own line; the others are only the ones
+chosen for its extension (desk_keys: staff and admins in the portal, the
+console), each a busy lamp (BLF), and every other key up to MAX_LINE_KEYS
+is cleared, so a removed one goes. A new phone is clean. A phone ignores
+keys it doesn't have (a T41P shows 6 a page).
 
 Tenants: each phone belongs to the tenant it was added in (tenant_id) and
 is that tenant's through and through: it logs in as the tenant's login
@@ -78,7 +79,7 @@ from collections import defaultdict, deque
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import BaseModel
 
@@ -100,7 +101,12 @@ MODELS = YEALINK_MODELS + list(CISCO_LINE_KEYS)
 CISCO_AGENT_RE = re.compile(r"^Cisco-(CP-\w+?)(?:-3PCC)?/(\d{1,4}(?:\.\d{1,4}){1,4})\b")
 REPEAT_MINUTES = 60
 VOICEMAIL_NUMBER = "*97"
-MAX_LINE_KEYS = 27  # a T46G/T46U/T54W's 27 (3 pages of 9 or 10); more models have fewer
+MAX_LINE_KEYS = 29  # the most any model here has (T48U, T57W); cleared up to this on every Yealink
+# Each model's line keys, its own line (key 1) included, pages of keys counted: what the editor offers to fill.
+# Not yet checked on the phones (the T41P is to be); a key beyond a phone's own is ignored by it, so a wrong
+# figure only shows too many or too few slots.
+YEALINK_LINE_KEYS = {"T41P": 15, "T46G": 27, "T31P": 2, "T31G": 2, "T33G": 4, "T34W": 4, "T43U": 21, "T44U": 21,
+                     "T46U": 27, "T48U": 29, "T53": 21, "T53W": 21, "T54W": 27, "T57W": 29, "T58W": 27}
 PHONEBOOK_SECONDS = 3600  # how often a phone refreshes its company directory
 PICKUP_PREFIX = "**"  # ** + extension answers that extension's ringing call (pbx.py, feature codes)
 DESKPHONE_BASE_URL = os.environ.get("PBX_DESKPHONE_BASE_URL", "").rstrip("/") or PROVISION_BASE_URL
@@ -233,7 +239,7 @@ def build_config(conn, phone, agent: Optional[str] = None, fetching: bool = Fals
               "account.1.srtp_encryption = 2",  # compulsory, as for the apps
               f"voice_mail.number.1 = {VOICEMAIL_NUMBER}",
               ""]
-    return "\n".join(lines + _phonebook_lines(conn, phone, e) + _line_keys(conn, e["ext"], phone["tenant_id"]))
+    return "\n".join(lines + _phonebook_lines(conn, phone, e) + _line_keys(conn, e["ext"], phone["tenant_id"], phone["model"]))
 
 
 def _phonebook_lines(conn, phone, e) -> list:
@@ -262,35 +268,60 @@ def _phonebook_lines(conn, phone, e) -> list:
     return lines + [""]
 
 
-def _blf_targets(conn, own: str, tenant: int) -> list:
-    """The extensions a phone gets busy lamps for: on a site, only its own site's and those on no site (so Pick Up
-    on a key never takes another office's call); on no site, every extension. Not its own."""
+def line_keys_for(model: str) -> int:
+    """A model's line keys, its own line included."""
+    m = (model or "").upper()
+    return CISCO_LINE_KEYS.get(m) or YEALINK_LINE_KEYS.get(m) or MAX_LINE_KEYS
+
+
+def key_label(ext: str, name: str, site: str = "") -> str:
+    """201 Mary, or 201 Mary - Dublin for someone at another site: plain ASCII, one line."""
+    text = f"{ext} {name}" + (f" - {site}" if site else "")
+    return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", text)).strip()
+
+
+def chosen_keys(conn, own: str, tenant: int) -> list:
+    """The keys chosen for an extension, by position: {position, target, name, label, active}. A target that's
+    switched off or gone keeps its place (active False, a blank key) until it's back or changed."""
     me = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?", (own, tenant)).fetchone()
-    site = me["site_id"] if me else None
-    return list(conn.execute("SELECT ext, name FROM extensions WHERE enabled = 1 AND ext != ? AND tenant_id = ? "
-                             "AND (? IS NULL OR site_id IS NULL OR site_id = ?) ORDER BY ext", (own, tenant, site, site)))
+    my_site = me["site_id"] if me else None
+    sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
+    out = []
+    for k in conn.execute("SELECT k.position, k.target, e.name, e.enabled, e.site_id FROM desk_keys k "
+                          "LEFT JOIN extensions e ON e.tenant_id = k.tenant_id AND e.ext = k.target "
+                          "WHERE k.tenant_id = ? AND k.ext = ? ORDER BY k.position", (tenant, own)):
+        other_site = sites.get(k["site_id"], "") if k["site_id"] is not None and k["site_id"] != my_site else ""
+        out.append({"position": k["position"], "target": k["target"], "name": k["name"] or "",
+                    "site": other_site, "label": key_label(k["target"], k["name"] or "", other_site),
+                    "active": bool(k["name"] is not None and k["enabled"])})
+    return out
 
 
-def _line_keys(conn, own: str, tenant: int) -> list:
-    """Busy lamps for the other extensions: lit while that one is on a
-    call, flashing while it rings; pressing it calls it, or answers it
-    while it rings. On a site, only its own site's extensions and those on
-    no site: so Pick Up on a key never takes another office's call (**<ext>
-    dialled on purpose still can). On no site, every extension."""
-    others = _blf_targets(conn, own, tenant)[:MAX_LINE_KEYS - 1]
+def _key_map(conn, own: str, tenant: int, keys: int) -> dict:
+    """position -> key, for the active chosen keys that fit a phone with this many keys."""
+    return {k["position"]: k for k in chosen_keys(conn, own, tenant) if k["active"] and 2 <= k["position"] <= keys}
+
+
+def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
+    """The keys chosen for the extension (desk_keys), each a busy lamp: lit
+    while that one is on a call, flashing while it rings; pressing it calls
+    it, or answers it while it rings. Nothing chosen, nothing shown: every
+    other key is cleared, so a removed one goes."""
+    chosen = _key_map(conn, own, tenant, line_keys_for(model))
     lines = ["features.pickup.blf_visual_enable = 1",
              # its Pick Up for a ringing busy lamp: ** and the extension (pbx.py's **<ext>)
              f"features.pickup.direct_pickup_code = {PICKUP_PREFIX}", ""]
-    for n, r in enumerate(others, start=2):
-        name = re.sub(r"[\r\n]", " ", r["name"])
+    for n in range(2, MAX_LINE_KEYS + 1):
+        k = chosen.get(n)
+        if not k:
+            lines += [f"linekey.{n}.type = 0", f"linekey.{n}.value = ", f"linekey.{n}.label = "]
+            continue
         lines += [f"linekey.{n}.type = 16",  # BLF
                   f"linekey.{n}.line = 1",
-                  f"linekey.{n}.value = {r['ext']}",
-                  f"linekey.{n}.label = {r['ext']} {name}",
+                  f"linekey.{n}.value = {k['target']}",
+                  f"linekey.{n}.label = {k['label']}",
                   # the code only: the phone adds the extension itself (**2000 for 2000)
                   f"linekey.{n}.pickup_value = {PICKUP_PREFIX}"]
-    for n in range(len(others) + 2, MAX_LINE_KEYS + 1):
-        lines += [f"linekey.{n}.type = 0", f"linekey.{n}.value = ", f"linekey.{n}.label = "]
     return lines + [""]
 
 
@@ -373,20 +404,22 @@ def build_cisco(conn, phone) -> str:
                        ("Secure_Call_Option_1_", "Required"),  # SRTP, compulsory as for the apps and the Yealinks
                        ("Extension_1_", "1"), ("Short_Name_1_", name), ("Extended_Function_1_", "")):
         put(key, value)
-    targets = _blf_targets(conn, e["ext"], phone["tenant_id"])[:keys - 1]
-    for n, r in enumerate(targets, start=2):
-        label = f"{r['ext']} {re.sub(r'[;=]', ' ', re.sub(r'[\r\n]', ' ', r['name']))}"[:40]
+    chosen = _key_map(conn, e["ext"], phone["tenant_id"], keys)
+    for n in range(2, keys + 1):
+        k = chosen.get(n)
         put(f"Extension_{n}_", "Disabled")
+        if not k:  # cleared, so a removed key goes
+            put(f"Short_Name_{n}_", "")
+            put(f"Extended_Function_{n}_", "")
+            continue
+        label = re.sub(r"[;=]", " ", k["label"])[:40]
         put(f"Short_Name_{n}_", label)
         # busy lamp + speed dial + call pickup: sub= where the SUBSCRIBE goes, usr= the extension the key is
         # about (what it dials, and whose state it looks for in the updates), both the watched extension. With
         # usr=$USER (the phone's own login) a CP-6861 dialled itself and ignored every update (amber, flashing).
         # $PROXY is line 1's server and port, so it all goes where line 1 registers, over TLS.
-        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@$PROXY;usr={r['ext']}@$PROXY;nme={label}")
-    for n in range(len(targets) + 2, keys + 1):  # the rest cleared, so a removed extension's key goes
-        put(f"Extension_{n}_", "Disabled")
-        put(f"Short_Name_{n}_", "")
-        put(f"Extended_Function_{n}_", "")
+        t = k["target"]
+        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={t}@$PROXY;usr={t}@$PROXY;nme={label}")
     return _cisco_xml(root)
 
 
@@ -818,6 +851,74 @@ def prov_phonebook(name: str, request: Request):
             return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
         body = directory.book_xml(conn, phone["tenant_id"], books[n - 1])
     return Response(body, media_type="application/xml", headers=_NO_STORE)
+
+
+# -- The keys chosen for an extension's desk phone (the console, and the portal's admins and staff) -----------
+
+class DeskKey(BaseModel):
+    position: int
+    target: str
+
+
+class DeskKeysRequest(BaseModel):
+    keys: List[DeskKey]
+
+
+def _desk_keys_view(conn, ext: str, tenant: int) -> dict:
+    phone = conn.execute("SELECT model FROM desk_phones WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone()
+    sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
+    me = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone()
+    options = [{"ext": r["ext"], "name": r["name"],
+                "site": sites.get(r["site_id"], "") if r["site_id"] is not None and r["site_id"] != me["site_id"] else ""}
+               for r in conn.execute("SELECT ext, name, site_id FROM extensions WHERE tenant_id = ? AND enabled = 1 "
+                                     "AND ext != ? ORDER BY ext", (tenant, ext))]
+    return {"ext": ext, "model": phone["model"] if phone else "",
+            # the keys this phone has besides its own line (key 1); with no phone, as many as any model has
+            "keys_available": (line_keys_for(phone["model"]) if phone else MAX_LINE_KEYS) - 1,
+            "keys": chosen_keys(conn, ext, tenant), "options": options}
+
+
+@router.get("/desk-keys/{ext}")
+def api_desk_keys(ext: str):
+    tenant = current_tenant()
+    with get_db() as conn:
+        if not conn.execute("SELECT 1 FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone():
+            raise HTTPException(404, "Extension not found.")
+        return _desk_keys_view(conn, ext, tenant)
+
+
+@router.put("/desk-keys/{ext}")
+def api_set_desk_keys(ext: str, req: DeskKeysRequest):
+    """Replaces the extension's keys. Any of the tenant's extensions, never its own or another tenant's. Kept
+    even beyond what its phone has (a bigger model shows them); the phone picks them up at its next check."""
+    tenant = current_tenant()
+    if len(req.keys) > MAX_LINE_KEYS - 1:
+        raise HTTPException(400, f"At most {MAX_LINE_KEYS - 1} keys.")
+    seen = set()
+    for k in req.keys:
+        if not 2 <= k.position <= MAX_LINE_KEYS:
+            raise HTTPException(400, f"Keys are numbered 2 to {MAX_LINE_KEYS} (key 1 is the phone's own line).")
+        if k.position in seen:
+            raise HTTPException(400, f"Key {k.position} is chosen twice.")
+        seen.add(k.position)
+    with _lock, get_db() as conn:
+        if not conn.execute("SELECT 1 FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone():
+            raise HTTPException(404, "Extension not found.")
+        known = {r["ext"] for r in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tenant,))}
+        current = {k["position"]: k["target"] for k in chosen_keys(conn, ext, tenant)}
+        for k in req.keys:
+            target = k.target.strip()
+            if target == ext:
+                raise HTTPException(400, "Key 1 is already your own line.")
+            # one that's gone may stay where it was (blank until it's back), but can't be newly chosen
+            if target not in known and current.get(k.position) != target:
+                raise HTTPException(400, f"There's no extension {target[:10]}.")
+        conn.execute("DELETE FROM desk_keys WHERE tenant_id = ? AND ext = ?", (tenant, ext))
+        conn.executemany("INSERT INTO desk_keys (tenant_id, ext, position, target) VALUES (?, ?, ?, ?)",
+                         [(tenant, ext, k.position, k.target.strip()) for k in req.keys])
+        conn.commit()
+        changes_log.info(f"Desk phone keys for {ext} (tenant {tenant}): {len(req.keys)} chosen")
+        return {"ok": True, **_desk_keys_view(conn, ext, tenant)}
 
 
 def _directory_phone(request: Request, what: str):

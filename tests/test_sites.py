@@ -67,17 +67,20 @@ def test_site_routes_for_the_portal_and_none_of_another_tenants(env, monkeypatch
     assert op.delete(f"/api/pbx/sites/{sid}").status_code == 404
 
 
-def test_desk_phone_keys_only_for_its_own_site(env, monkeypatch):
+def test_desk_phone_keys_name_another_site(env, monkeypatch):
+    """Any extension can be a key; one at another site says which (201 Mary - Dublin), one at its own doesn't."""
     op, pbx, tid, code = setup(env, monkeypatch)
     o = op.post("/api/pbx/sites", json={"name": "Ogonnolloe", "ext_min": 2000, "ext_max": 2999}).json()["id"]
     k = op.post("/api/pbx/sites", json={"name": "Killaloe", "ext_min": 3000, "ext_max": 3999}).json()["id"]
     for ext, site in (("2000", o), ("2001", o), ("3000", k), ("4000", None)):
         assert op.post("/api/pbx/extensions", json={"ext": ext, "name": f"E{ext}", "site_id": site}).status_code == 200
+    r = op.put("/api/pbx/desk-keys/2001", json={"keys": [{"position": 2, "target": "2000"}, {"position": 3, "target": "3000"},
+                                                         {"position": 4, "target": "4000"}]})
+    assert r.status_code == 200
+    assert [k["label"] for k in r.json()["keys"]] == ["2000 E2000", "3000 E3000 - Killaloe", "4000 E4000"]
     import deskphones
     with pbx.get_db() as conn:
-        def keys(own):
-            return [ln.split(" = ")[1] for ln in deskphones._line_keys(conn, own, tid) if ".value = " in ln and
-                    ln.split(" = ")[1]]
-        assert keys("2001") == ["2000", "4000"]  # its own site and those on none: never Killaloe's
-        assert keys("3000") == ["4000"]
-        assert keys("4000") == ["2000", "2001", "3000"]  # on no site: every extension
+        lines = deskphones._line_keys(conn, "2001", tid, "T46G")
+    assert "linekey.3.value = 3000" in lines and "linekey.3.label = 3000 E3000 - Killaloe" in lines
+    options = {o["ext"]: o["site"] for o in op.get("/api/pbx/desk-keys/2001").json()["options"]}
+    assert options == {"2000": "", "3000": "Killaloe", "4000": ""}

@@ -393,6 +393,16 @@ the console: live status,
 extensions, outbound trunk order/caller ID/Voxbeam route, inbound routing
 and ring groups.
 
+**Desk phone keys:** a desk phone starts clean: key 1 its own line, every
+other key blank. Its keys are chosen in the portal (staff for their own
+extension, under Desk phone keys; admins for any, under Desk phones →
+Keys) or the console (Desk phones → Keys): each a busy lamp for one of
+the tenant's extensions (`desk_keys`, by key position). They're kept with
+the extension, not the phone, so a new phone or model keeps them; keys
+beyond what a model has (`YEALINK_LINE_KEYS`, `CISCO_LINE_KEYS`) are kept
+but not sent. A switched-off or deleted target leaves its key blank, in
+its place. Phones pick changes up at their hourly check or a restart.
+
 **Busy lamps (BLF) and presence:** the portal dialplan has a hint per
 enabled extension (`exten => 201,hint,PJSIP/201` in `[portal-hints]`),
 and each extension's `subscribe_context` points there, so a phone or app
@@ -606,9 +616,9 @@ extension. Each site has:
 - **its own pickup group**: `*8` answers a ringing phone of the same site
   only (`named_call_group`/`named_pickup_group` `<prefix>-site<id>`);
   `**<ext>` still answers a given extension anywhere;
-- **its desk phones' busy-lamp keys** are for its own site's extensions
-  (and those on no site) only, so Pick Up on a key never takes another
-  office's call; a desk phone on no site gets keys for every extension.
+- **its desk phones' keys** name the site of an extension at another
+  site (`201 Mary - Dublin`); any extension can be chosen, so Pick Up on
+  such a key does answer another office's call, as chosen.
 
 Managed in the portal (admins: Extensions → Sites, a Site on each
 extension, extensions grouped by site) and the console (Extensions →
@@ -1494,8 +1504,8 @@ doesn't know, so each one was checked on the phone): line 1 is the
 extension over TLS with SRTP required, the other lines are off, and the
 other line keys are busy lamps (`fnc=blf+sd+cp;sub=<ext>@$PROXY;usr=<ext>@$PROXY`: `usr=` is the watched
 extension, not the phone's own login, or the key dials itself and ignores the updates, flashing amber; the phone
-must also allow busy lamps on line keys, `Customizable_PLK_Options` `sd;blf;cp;`) for the same extensions a
-Yealink gets. The phone's own forwarding and do-not-disturb codes are
+must also allow busy lamps on line keys, `Customizable_PLK_Options` `sd;blf;cp;`) for the keys chosen, as on a
+Yealink. The phone's own forwarding and do-not-disturb codes are
 cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
 for any ringing extension); `*97`/`*98` stay voicemail. Its web page's admin
 password is gwphones' own (`Admin_Password`, always with upper and lower

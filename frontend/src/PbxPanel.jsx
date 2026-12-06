@@ -105,6 +105,7 @@ export default function PbxPanel({ apiBase, callNumber }) {
       [/reset-voicemail-pin$/, "Setting a new voicemail PIN…"],
       [/\/voicemail-pin$/, "Saving the PIN…"],
       [/^\/apply$/, "Applying to the phone system…"],
+      [/^\/desk-keys/, "Saving the keys…"],
       [/^\/desk-phones/, method === "DELETE" ? "Removing the phone…" : "Saving the desk phone…"],
       [/^\/click-to-call$/, "Ringing your extension…"],
       [/^\/call-links/, method === "DELETE" ? "Deleting the link…" : "Saving the link and applying…"],
@@ -970,6 +971,7 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
   const [data, setData] = useState(null);
   const [draft, setDraft] = useState({ mac: "", ext: "", model: "" });
   const [open, setOpen] = useState(null); // mac whose RPS details are showing
+  const [keysOpen, setKeysOpen] = useState(null); // mac whose keys are showing
   const extName = (n) => config.extensions.find((e) => e.ext === n)?.name || "?";
 
   const load = useCallback(async () => {
@@ -1007,9 +1009,9 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
           : "Add the phone here, then set it up on its web page (Auto Provision) with the details shown for it, or add it in Yealink RPS (set PBX_RPS_ACCESS_KEY and PBX_RPS_ACCESS_SECRET to do that automatically). "}
         Older models (T41P, T46G) may not be served by RPS: set those up by hand. It then checks for changes every{" "}
         {data.repeat_minutes} minutes and whenever it restarts. Each desk phone needs its own extension
-        (an extension takes one device at a time). The first key is its own line; the next
-        ones are busy lamps for the other extensions (lit while on a call, flashing while ringing: press to call, or to
-        answer it while it rings).
+        (an extension takes one device at a time). The first key is its own line; the others are
+        blank until chosen (Keys, here, or by the person in the portal): each a busy lamp for one extension (lit while on a
+        call, flashing while ringing: press to call, or to answer it while it rings). They're kept with the extension.
       </p>
       <form className="idea-form-row pbx-add-row" onSubmit={add}>
         <input
@@ -1074,6 +1076,9 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                     ) : <span className="pbx-hint">Never</span>}
                   </td>
                   <td className="pbx-actions">
+                    <button className="ticket-action-btn" onClick={() => setKeysOpen(keysOpen === p.mac ? null : p.mac)}>
+                      {keysOpen === p.mac ? "Hide keys" : "Keys"}
+                    </button>
                     <button className="ticket-action-btn" onClick={() => setOpen(open === p.mac ? null : p.mac)}>
                       {open === p.mac ? "Hide details" : "Setup details"}
                     </button>
@@ -1098,6 +1103,15 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
                   </td>
                 </tr>,
               ];
+              if (keysOpen === p.mac) {
+                rows.push(
+                  <tr key={`${p.mac}-keys`}>
+                    <td colSpan={5} className="ticket-action-panel">
+                      <ConsoleDeskKeys ext={p.ext} apiBase={apiBase} send={send} busy={busy} />
+                    </td>
+                  </tr>
+                );
+              }
               if (open === p.mac) {
                 rows.push(
                   <tr key={`${p.mac}-rps`}>
@@ -1133,6 +1147,49 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
       {data.rps && <RpsCheck apiBase={apiBase} phones={data.phones} />}
       <FirmwareSection apiBase={apiBase} />
     </section>
+  );
+}
+
+// The keys chosen for an extension's desk phone (as staff and admins choose them in the portal): key 1 its
+// own line, each other one a busy lamp for one extension, or nothing.
+function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
+  const [view, setView] = useState(null);
+  const [chosen, setChosen] = useState({});
+  const take = (v) => { setView(v); setChosen(Object.fromEntries(v.keys.map((k) => [k.position, k.target]))); };
+  useEffect(() => {
+    fetch(`${apiBase}/api/pbx/desk-keys/${ext}`, { headers: tenantHeaders() }).then((r) => (r.ok ? r.json() : null)).then((v) => v && take(v));
+  }, [apiBase, ext]);
+  if (!view) return <p className="pbx-hint">Loading…</p>;
+  const byExt = Object.fromEntries(view.options.map((o) => [o.ext, o]));
+  const name = (o) => `${o.ext} ${o.name}${o.site ? ` - ${o.site}` : ""}`;
+  const last = view.keys_available + 1;
+  const extra = Object.entries(chosen).filter(([pos, t]) => Number(pos) > last && t);
+  const save = async () => {
+    const keys = Object.entries(chosen).filter(([, t]) => t).map(([pos, target]) => ({ position: Number(pos), target }));
+    const r = await send("PUT", `/desk-keys/${ext}`, { keys }, "Keys saved: the phone picks them up at its next check, or when restarted.");
+    if (r && r.keys) take(r);
+  };
+  return (
+    <div>
+      <div className="ticket-action-label">Keys on extension {ext}'s {view.model || "phone"} ({view.keys_available} besides its own line):</div>
+      {Array.from({ length: view.keys_available }, (_, i) => i + 2).map((pos) => {
+        const t = chosen[pos] || "";
+        return (
+          <div key={pos} style={{ margin: "4px 0" }}>
+            <span className="pbx-hint">Key {pos}</span>{" "}
+            <select className="idea-select pbx-select" value={t} disabled={busy}
+              onChange={(e) => setChosen({ ...chosen, [pos]: e.target.value })}>
+              <option value="">Not used</option>
+              {t && !byExt[t] && <option value={t}>{t} (switched off or removed: blank for now)</option>}
+              {view.options.map((o) => <option key={o.ext} value={o.ext}>{name(o)}</option>)}
+            </select>
+          </div>
+        );
+      })}
+      {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, t]) =>
+        `key ${pos} (${byExt[t] ? name(byExt[t]) : t})`).join(", ")}.</p>}
+      <button className="ticket-action-btn" disabled={busy} onClick={save}>Save keys</button>
+    </div>
   );
 }
 

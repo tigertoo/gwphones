@@ -118,7 +118,8 @@ PORTAL_ROUTES = {
     ("PUT", "/api/pbx/call-links/{link_id}"),
     ("POST", "/api/pbx/call-links/{link_id}/new-url"),
     ("DELETE", "/api/pbx/call-links/{link_id}"),
-    # Desk phones (deskphones.py): the tenant's own only; admins only in the portal.
+    # Desk phones (deskphones.py): the tenant's own only; admins only in the portal, except desk-keys: staff
+    # choose their own phone's keys (the portal checks the extension is theirs).
     ("GET", "/api/pbx/desk-phones"),
     ("POST", "/api/pbx/desk-phones"),
     ("PUT", "/api/pbx/desk-phones/{mac}"),
@@ -126,6 +127,8 @@ PORTAL_ROUTES = {
     ("POST", "/api/pbx/desk-phones/{mac}/rps"),
     ("DELETE", "/api/pbx/desk-phones/{mac}"),
     ("GET", "/api/pbx/desk-phones/{mac}/config.cfg"),
+    ("GET", "/api/pbx/desk-keys/{ext}"),
+    ("PUT", "/api/pbx/desk-keys/{ext}"),
     # Billing (tenant_billing.py): the tenant's own statements, month and calls, prices only.
     ("GET", "/api/pbx/billing/statements"),
     ("GET", "/api/pbx/billing/statements/{sid}/pdf"),

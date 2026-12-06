@@ -42,8 +42,13 @@ def test_challenge_then_config(phones):
     ext = dict(pbx.get_db().execute("SELECT * FROM extensions WHERE tenant_id = 1 AND ext = '201'").fetchone())
     assert "account.1.user_name = 201" in cfg and f"account.1.password = {ext['password']}" in cfg
     assert "account.1.sip_server.1.transport_type = 2" in cfg and "account.1.srtp_encryption = 2" in cfg
-    # busy lamps: the main tenant's other extensions only
-    assert "linekey.2.value = 202" in cfg and "linekey.3.value = 203" in cfg and "linekey.4.type = 0" in cfg
+    # a clean phone: its own line only, every other key cleared
+    assert "linekey.2.type = 0" in cfg and "linekey.2.value = \n" in cfg and "linekey.29.type = 0" in cfg
+    # chosen keys: busy lamps, in their places
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": 2, "target": "202"},
+                                                           {"position": 4, "target": "203"}]}).status_code == 200
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "linekey.2.value = 202" in cfg and "linekey.3.type = 0" in cfg and "linekey.4.value = 203" in cfg
     # the code only: the phone adds the extension (it sent **20002000 with **2000 here)
     assert "linekey.2.pickup_value = **\n" in cfg and "features.pickup.direct_pickup_code = **" in cfg
     assert "static.security.trust_certificates = 1" in cfg
@@ -54,6 +59,9 @@ def test_tenant_phone(phones):
     main, pbx, op, acme_op, acme, code, pw = phones
     cfg = fetch(main, MAC2, basic(MAC2, pw[MAC2])).text
     assert f"account.1.user_name = {code}202" in cfg and f"account.1.auth_name = {code}202" in cfg
+    assert "linekey.2.type = 0" in cfg  # clean until chosen
+    assert acme_op.put("/api/pbx/desk-keys/202", json={"keys": [{"position": 2, "target": "201"}]}).status_code == 200
+    cfg = fetch(main, MAC2, basic(MAC2, pw[MAC2])).text
     assert "linekey.2.value = 201" in cfg and "linekey.3.type = 0" in cfg  # Acme's 201, nothing of the main tenant's
     assert "203" not in cfg.split("account.1.password")[1].split("\n", 1)[1]
 
@@ -162,3 +170,46 @@ def test_tenant_hostname_for_provisioning(phones):
     assert c.get(f"/prov/yealink/{MAC2}.cfg", headers={**basic(MAC2, pw[MAC2]), "Host": "pbx.example"}).status_code == 200
     # the main tenant's phone under Acme's hostname: refused
     assert c.get(f"/prov/yealink/{MAC}.cfg", headers={**basic(MAC, pw[MAC]), "Host": host}).status_code == 401
+
+
+def test_chosen_keys_rules(phones):
+    """Any of the tenant's extensions, never its own or another tenant's; kept with the extension (a new phone
+    keeps them); a switched-off one leaves its key blank but keeps its place; deleting the extension clears them."""
+    main, pbx, op, acme_op, acme, code, pw = phones
+
+    def put(client, ext, keys):
+        return client.put(f"/api/pbx/desk-keys/{ext}", json={"keys": [{"position": p, "target": t} for p, t in keys]})
+    assert put(op, "201", [(2, "201")]).status_code == 400  # its own line is key 1
+    assert put(op, "201", [(2, "999")]).status_code == 400  # no such extension
+    assert put(op, "201", [(1, "202")]).status_code == 400 and put(op, "201", [(30, "202")]).status_code == 400
+    assert put(op, "201", [(2, "202"), (2, "203")]).status_code == 400
+    assert put(acme_op, "202", [(2, "203")]).status_code == 400  # the main tenant's 203: not Acme's
+    assert acme_op.get("/api/pbx/desk-keys/203").status_code == 404
+    assert put(op, "201", [(2, "202"), (3, "203")]).status_code == 200
+    assert acme_op.get("/api/pbx/desk-keys/201").json()["keys"] == []  # Acme's 201 is its own
+    view = op.get("/api/pbx/desk-keys/201").json()
+    assert view["model"] == "T46G" and view["keys_available"] == 26 and [k["target"] for k in view["keys"]] == ["202", "203"]
+    # switched off: blank on the phone, still in its place
+    with pbx.get_db() as conn:
+        conn.execute("UPDATE extensions SET enabled = 0 WHERE tenant_id = 1 AND ext = '202'")
+        conn.commit()
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "linekey.2.type = 0" in cfg and "linekey.3.value = 203" in cfg
+    keys = op.get("/api/pbx/desk-keys/201").json()["keys"]
+    assert keys[0]["target"] == "202" and keys[0]["active"] is False
+    assert put(op, "201", [(2, "202"), (3, "203")]).status_code == 200  # saving again keeps it
+    # a new phone (another model) on the extension keeps them; a T31P only shows what fits
+    assert op.delete(f"/api/pbx/desk-phones/{MAC}").status_code == 200
+    assert op.post("/api/pbx/desk-phones", json={"mac": MAC, "ext": "201", "model": "T31P"}).status_code == 200
+    new_pw = pbx.get_db().execute("SELECT prov_pass FROM desk_phones WHERE mac = ?", (MAC,)).fetchone()[0]
+    with pbx.get_db() as conn:
+        conn.execute("UPDATE extensions SET enabled = 1 WHERE tenant_id = 1 AND ext = '202'")
+        conn.commit()
+    cfg = fetch(main, MAC, basic(MAC, new_pw)).text
+    assert "linekey.2.value = 202" in cfg and "linekey.3.type = 0" in cfg  # a T31P has 2 keys
+    assert op.get("/api/pbx/desk-keys/201").json()["keys_available"] == 1
+    # deleting the extension clears its own keys
+    assert op.post("/api/pbx/extensions", json={"ext": "299", "name": "Temp"}).status_code == 200
+    assert put(op, "299", [(2, "202")]).status_code == 200
+    assert op.delete("/api/pbx/extensions/299").status_code == 200
+    assert pbx.get_db().execute("SELECT COUNT(*) FROM desk_keys WHERE tenant_id = 1 AND ext = '299'").fetchone()[0] == 0

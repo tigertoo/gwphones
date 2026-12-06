@@ -631,6 +631,16 @@ def get_db() -> sqlite3.Connection:
            -- block of extension numbers (Dublin 2000-2999).
            -- What a tenant's directory knows about an extension's person beyond
            -- its name (from Microsoft 365: directory.py)
+           -- The keys a person chose for their desk phone (deskphones.py): key
+           -- `position` (2 up; 1 is their own line) a busy lamp for `target`, one of
+           -- the tenant's extensions. Kept with the extension, so a new phone
+           -- or model keeps them; nothing chosen, nothing shown.
+           CREATE TABLE IF NOT EXISTS desk_keys (
+               tenant_id INTEGER NOT NULL,
+               ext TEXT NOT NULL,
+               position INTEGER NOT NULL,
+               target TEXT NOT NULL,
+               PRIMARY KEY (tenant_id, ext, position));
            CREATE TABLE IF NOT EXISTS directory_extras (
                tenant_id INTEGER NOT NULL,
                ext TEXT NOT NULL,
@@ -2663,7 +2673,8 @@ def api_delete_tenant(tenant_id: int, req: TenantDelete):
         t = tenant_names(conn, tenant_id)
         logins = [t.login(x["ext"]) for x in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tenant_id,))]
         phones = conn.execute("SELECT mac, rps_id FROM desk_phones WHERE tenant_id = ?", (tenant_id,)).fetchall()
-        for table in (*TENANT_TABLES, "sites", "tenant_settings", "apply_pending", "contacts", "directory_extras"):
+        for table in (*TENANT_TABLES, "sites", "tenant_settings", "apply_pending", "contacts", "directory_extras",
+                      "desk_keys"):
             conn.execute(f"DELETE FROM {table} WHERE tenant_id = ?", (tenant_id,))
         for p in phones:
             conn.execute("DELETE FROM desk_firmware_attempts WHERE mac = ?", (p["mac"],))
@@ -3615,6 +3626,8 @@ def api_delete_extension(ext: str):
                 conn.execute("UPDATE ring_groups SET members = ? WHERE number = ? AND tenant_id = ?",
                              (",".join(m for m in _members(g) if m != ext), g["number"], tid))
         conn.execute("DELETE FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tid))
+        conn.execute("DELETE FROM desk_keys WHERE ext = ? AND tenant_id = ?", (ext, tid))  # its own; keys others
+        # chose for it stay, blank, until the number is back or they change them
         conn.execute("UPDATE ring_groups SET voicemail = '' WHERE voicemail = ? AND tenant_id = ?", (ext, tid))
         _revoke_setup_links(conn, ext)
         conn.commit()

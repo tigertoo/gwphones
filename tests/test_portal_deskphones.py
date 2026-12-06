@@ -123,3 +123,20 @@ def test_rps_failure_details_stay_with_the_operator(world, monkeypatch):
     from gwportal import db
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'desk phone: Yealink RPS sync'").fetchone()[0] == 1
+
+
+def test_desk_keys_staff_own_only_admins_any(world):
+    """Staff choose the keys on their own extension's phone only; admins any of the tenant's; never another
+    tenant's extension, as a key or as whose keys."""
+    ann, admin = world["client"]("ann"), world["client"]("admin")
+    v = ann.get("/api/desk-keys/201").json()
+    assert v["keys"] == [] and [o["ext"] for o in v["options"]] == ["202"]  # clean; any other of its tenant's
+    r = ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "202"}]})
+    assert r.status_code == 200 and [k["target"] for k in r.json()["keys"]] == ["202"]
+    assert ann.get("/api/desk-keys/202").status_code == 404  # not hers
+    assert ann.put("/api/desk-keys/202", json={"keys": []}).status_code == 404
+    assert admin.put("/api/desk-keys/202", json={"keys": [{"position": 3, "target": "201"}]}).status_code == 200
+    assert admin.get("/api/desk-keys/201").json()["keys"][0]["target"] == "202"
+    # the main tenant's 203 isn't Acme's: not a key, and not whose keys
+    assert admin.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "203"}]}).status_code == 400
+    assert admin.get("/api/desk-keys/203").status_code == 404

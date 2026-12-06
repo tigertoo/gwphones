@@ -56,11 +56,17 @@ def test_challenge_then_profile(cisco):
     # the phone's own forwarding / DND codes cleared (the server does them), pickup as gwphones'
     assert p["Cfwd_All_Act_Code"] == "" and p["DND_Act_Code"] == "" and p["Call_Pickup_Code"] == "**"
     assert p["Group_Call_Pickup_Code"] == "*8"
-    # busy lamps for the main tenant's other extensions, as many as the 6861's 4 keys allow
+    # a clean phone: its own line only
+    assert all(p[f"Extended_Function_{n}_"] == "" and p[f"Short_Name_{n}_"] == "" for n in (2, 3, 4))
+    # chosen keys, in their places; one beyond the 6861's 4 keys is kept but not sent
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": 2, "target": "202"}, {"position": 3, "target": "203"},
+                                                           {"position": 6, "target": "202"}]}).status_code == 200
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
     assert p["Extended_Function_2_"].startswith("fnc=blf+sd+cp;sub=202@$PROXY;usr=202@$PROXY;nme=202 ")
     assert "sub=203@$PROXY" in p["Extended_Function_3_"]
     assert p["Extension_2_"] == "Disabled" and p["Extended_Function_4_"] == ""
-    assert "Extended_Function_5_" not in p
+    assert "Extended_Function_5_" not in p and "Extended_Function_6_" not in p
+    assert op.get("/api/pbx/desk-keys/201").json()["keys_available"] == 3
     assert p["Line_Enable_2_"] == "No"
 
 
@@ -75,6 +81,7 @@ def test_each_make_its_own_file_and_its_own_credentials(cisco):
 
 def test_tenant_phone_and_names_that_could_break_xml(cisco):
     main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    assert acme_op.put("/api/pbx/desk-keys/202", json={"keys": [{"position": 2, "target": "201"}]}).status_code == 200
     with pbx.get_db() as conn:
         conn.execute("UPDATE extensions SET name = ? WHERE tenant_id = ? AND ext = '201'", ("O'Brien & <Sons>; a=b", acme))
         conn.execute("UPDATE extensions SET name = ? WHERE tenant_id = ? AND ext = '202'", ('Mary "Desk" & Co', acme))

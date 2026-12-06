@@ -4,6 +4,7 @@ import { Account } from "./Account";
 import { Billing } from "./Billing";
 import { Contacts } from "./Contacts";
 import { DeskPhones } from "./DeskPhones";
+import { DeskKeys } from "./DeskKeys";
 import { Extensions, Recordings, SitesPage, Status } from "./Phones";
 import { Routing } from "./Routing";
 import { CodeStep, LinkPage, SetUpCodes, SignIn } from "./SignIn";
@@ -24,7 +25,7 @@ const MENU = {
     ["Organisation", [["staff", "Staff"], ["contacts", "Contacts"], ["sites", "Sites"], ["microsoft", "Microsoft 365"]]],
     ["Billing", [["billing", "Statements and calls"]]],
   ],
-  user: [[null, [["extensions", "My phone"], ["status", "Status"], ["recordings", "Recordings"]]]],
+  user: [[null, [["extensions", "My phone"], ["keys", "Desk phone keys"], ["status", "Status"], ["recordings", "Recordings"]]]],
 };
 
 
@@ -33,6 +34,18 @@ export default function App() {
   if (path === "/invite") return <Frame><LinkPage kind="invite" /></Frame>;
   if (path === "/reset") return <Frame><LinkPage kind="reset" /></Frame>;
   return <Portal />;
+}
+
+// Staff: the keys on their own desk phone (admins set anyone's under Desk phones).
+function MyDeskKeys({ me }) {
+  return (
+    <section>
+      <h2>Desk phone keys</h2>
+      {me.ext ? <DeskKeys ext={me.ext} ownName={me.name}
+        noPhone="There's no desk phone on your extension. Ask your admin if you need one." />
+        : <p className="muted">You don't have an extension yet. Ask your admin to set one up.</p>}
+    </section>
+  );
 }
 
 function Frame({ tenant, children, right, wide }) {
@@ -116,6 +129,7 @@ function Portal() {
       {tab === "extensions" && <Extensions me={me} />}
       {tab === "routing" && me.role === "admin" && <Routing />}
       {tab === "desk" && me.role === "admin" && <DeskPhones />}
+      {tab === "keys" && me.role !== "admin" && <MyDeskKeys me={me} />}
       {tab === "billing" && me.role === "admin" && <Billing />}
       {tab === "contacts" && me.role === "admin" && <Contacts />}
       {tab === "status" && <Status />}
