@@ -49,6 +49,7 @@ def test_challenge_then_profile(cisco):
     ext = pbx.get_db().execute("SELECT * FROM extensions WHERE tenant_id = 1 AND ext = '201'").fetchone()
     assert p["User_ID_1_"] == "201" and p["Auth_ID_1_"] == "201" and p["Password_1_"] == ext["password"]
     assert p["SIP_Transport_1_"] == "TLS" and p["Secure_Call_Option_1_"] == "Required" and p["Register_1_"] == "Yes"
+    assert p["Secure_Call_Setting"] == "Yes" and p["Secure_Call_Serv"] == "Yes"
     assert p["Profile_Rule"] == f"[--uid {CISCO} --pwd {pw[CISCO]}]" + deskphones.server_url(1, "cisco") + f"{CISCO}.xml"
     assert p["Time_Zone"] == "GMT" and p["Voice_Mail_Number"] == "*97"
     # the phone's own forwarding / DND codes cleared (the server does them), pickup as gwphones'

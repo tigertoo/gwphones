@@ -328,6 +328,10 @@ def build_cisco(conn, phone) -> str:
     put("Daylight_Saving_Time_Rule", "start=3/-1/7/1;end=10/-1/7/2;save=1")
     put("Primary_NTP_Server", "pool.ntp.org")
     put("Voice_Mail_Number", VOICEMAIL_NUMBER)
+    # Encrypted audio (SRTP), which every extension requires: the line's Secure Call Option alone isn't enough on
+    # the CP-6861 (it offered plain RTP/AVP and Asterisk refused it, 488); the phone-wide switch has to be on too.
+    put("Secure_Call_Serv", "Yes")
+    put("Secure_Call_Setting", "Yes")
     for name, value in _cisco_codes().items():
         put(name, value)
     e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?",
