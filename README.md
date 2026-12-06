@@ -1500,7 +1500,13 @@ cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
 for any ringing extension); `*97`/`*98` stay voicemail. Its web page's admin
 password is gwphones' own (`Admin_Password`, always with upper and lower
 case, a digit and a symbol, which its firmware wants), shown in the
-console and portal; it replaces the one chosen at first start. The company
+console and portal; it replaces the one chosen at first start. Its web "user"
+login can't be turned off on its own (only the whole web server can), so it
+gets a long password nobody is shown (`User_Password`, derived from the
+phone's provisioning password; new with a new one), and the prompt for one
+is off: only admin signs in. Phone-screen menus that ask for the user
+password (Factory Reset, Profile Rule) are then closed to staff; the keypad
+reset still works. The company
 directory is its XML Directory Service (Directories > Company directory):
 `/prov/cisco/directory/`, with the phone's own credentials as XML User
 Name / Password, a menu of the same books a Yealink gets (straight to the

@@ -177,3 +177,20 @@ def test_company_directory(cisco, monkeypatch):
     keys = {k.findtext("Name"): k.findtext("URL") for k in second.findall("SoftKeyItem")}
     assert keys["Previous"].endswith("?page=1") and keys["Next"].endswith("?page=3")
     assert fetch(main, "/prov/cisco/directory/9", basic(CISCO, pw[CISCO])).status_code == 404
+
+
+def test_no_web_user_login(cisco):
+    """The web "user" login gets a long password nobody is shown: stable between fetches, new with a new
+    provisioning password, within the firmware's rules; the prompt for one is off; hidden in the preview."""
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    first = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    again = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    assert first["User_Password"] == again["User_Password"] and first["User_Password_Prompt"] == "No"
+    user = first["User_Password"]
+    assert deskphones._cisco_password_ok(user) and len(user) >= 20 and user != first["Admin_Password"]
+    row = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}[CISCO]
+    assert user not in str(row)  # never shown
+    assert "<User_Password>********</User_Password>" in op.get(f"/api/pbx/desk-phones/{CISCO}/config.cfg").text
+    op.post(f"/api/pbx/desk-phones/{CISCO}/new-password")
+    new = pbx.get_db().execute("SELECT prov_pass FROM desk_phones WHERE mac = ?", (CISCO,)).fetchone()[0]
+    assert profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, new)).text)["User_Password"] != user

@@ -324,6 +324,8 @@ def build_cisco(conn, phone) -> str:
     # its web page's admin password, gwphones' own (shown in the console and the portal), as for a Yealink
     if _cisco_password_ok(phone["admin_pass"]):
         put("Admin_Password", phone["admin_pass"])
+    put("User_Password", cisco_user_password(phone))  # no web "user" login: see cisco_user_password
+    put("User_Password_Prompt", "No")
     put("Resync_Periodic", REPEAT_MINUTES * 60)
     put("Resync_On_Reset", "Yes")
     # Ireland: GMT, summer time from the last Sunday of March 01:00 to the last Sunday of October 02:00
@@ -527,6 +529,15 @@ def cisco_admin_password() -> str:
           secrets.choice(string.digits), secrets.choice(CISCO_SYMBOLS)] + rest
     secrets.SystemRandom().shuffle(pw)
     return "".join(pw)
+
+
+def cisco_user_password(phone) -> str:
+    """The phone's web "user" login, made unusable: its firmware has no switch to turn it off, so it gets a long
+    password nobody is ever shown. Derived from the phone's provisioning password (stable from one fetch to the
+    next, new with a new provisioning password), and shaped to the firmware's rules."""
+    digest = hmac.new(phone["prov_pass"].encode(), b"cisco web user login " + phone["mac"].encode(), hashlib.sha256)
+    body = base64.b64encode(digest.digest()).decode().translate(str.maketrans("+/=", "#%@"))[:20]
+    return "Aa1!" + body  # upper, lower, digit and symbol whatever the rest is
 
 
 def _cisco_password_ok(pw: str) -> bool:
@@ -756,6 +767,7 @@ def api_desk_phone_config(mac: str):
         body = re.sub(r"--pwd [^\]]+\]", "--pwd ********]", body)
         body = re.sub(r"<Admin_Password>[^<]*</Admin_Password>", "<Admin_Password>********</Admin_Password>", body)
         body = re.sub(r"<XML_Password>[^<]*</XML_Password>", "<XML_Password>********</XML_Password>", body)
+        body = re.sub(r"<User_Password>[^<]*</User_Password>", "<User_Password>********</User_Password>", body)
         return Response(body, media_type="text/xml", headers=_NO_STORE)
     with get_db() as conn:
         body = build_config(conn, phone, phone["last_fetch_agent"])
