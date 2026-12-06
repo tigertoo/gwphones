@@ -332,6 +332,9 @@ def build_cisco(conn, phone) -> str:
     # the CP-6861 (it offered plain RTP/AVP and Asterisk refused it, 488); the phone-wide switch has to be on too.
     put("Secure_Call_Serv", "Yes")
     put("Secure_Call_Setting", "Yes")
+    # What line keys may do (Voice > Att Console > General). The CP-6861 came with "sd;" (speed dial only): a
+    # busy-lamp key was then a "User Error" (amber, an error tone when pressed, updates ignored).
+    put("Customizable_PLK_Options", "sd;blf;cp;")
     for name, value in _cisco_codes().items():
         put(name, value)
     e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?",
@@ -358,10 +361,11 @@ def build_cisco(conn, phone) -> str:
         label = f"{r['ext']} {re.sub(r'[;=]', ' ', re.sub(r'[\r\n]', ' ', r['name']))}"[:40]
         put(f"Extension_{n}_", "Disabled")
         put(f"Short_Name_{n}_", label)
-        # busy lamp + speed dial + call pickup (Cisco's documented form): sub= the extension watched, usr= which
-        # of the phone's lines subscribes; $PROXY and $USER are the phone's own (line 1's server and port, its
-        # login), so the subscription goes where line 1 registers, over TLS, not to the bare host on port 5060.
-        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@$PROXY;usr=$USER@$PROXY;nme={label}")
+        # busy lamp + speed dial + call pickup: sub= where the SUBSCRIBE goes, usr= the extension the key is
+        # about (what it dials, and whose state it looks for in the updates), both the watched extension. With
+        # usr=$USER (the phone's own login) a CP-6861 dialled itself and ignored every update (amber, flashing).
+        # $PROXY is line 1's server and port, so it all goes where line 1 registers, over TLS.
+        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={r['ext']}@$PROXY;usr={r['ext']}@$PROXY;nme={label}")
     for n in range(len(targets) + 2, keys + 1):  # the rest cleared, so a removed extension's key goes
         put(f"Extension_{n}_", "Disabled")
         put(f"Short_Name_{n}_", "")

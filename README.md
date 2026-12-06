@@ -1492,8 +1492,9 @@ The file is a `<flat-profile>` of the phone's own setting names (spaces to
 underscores, `_N_` for a line or key; the phone silently ignores names it
 doesn't know, so each one was checked on the phone): line 1 is the
 extension over TLS with SRTP required, the other lines are off, and the
-other line keys are busy lamps (`fnc=blf+sd+cp;sub=<ext>@$PROXY;usr=$USER@$PROXY`: without
-`usr=` and `$PROXY` the subscription fails, the key flashing orange) for the same extensions a
+other line keys are busy lamps (`fnc=blf+sd+cp;sub=<ext>@$PROXY;usr=<ext>@$PROXY`: `usr=` is the watched
+extension, not the phone's own login, or the key dials itself and ignores the updates, flashing amber; the phone
+must also allow busy lamps on line keys, `Customizable_PLK_Options` `sd;blf;cp;`) for the same extensions a
 Yealink gets. The phone's own forwarding and do-not-disturb codes are
 cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
 for any ringing extension); `*97`/`*98` stay voicemail. Not for Cisco yet:
