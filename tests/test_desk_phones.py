@@ -257,3 +257,22 @@ def test_shared_lines(phones):
     assert "PBX_SHARED=1" not in conf.split("[201]")[1].split("\n[")[0]
     dnd = plan.split("exten => *78,1,Answer()")[1].split("exten =>")[0]
     assert '"${PBX_SHARED}" = "1"]?shared' in dnd and "feature-not-avail-line" in plan
+
+
+def test_no_web_user_login(phones):
+    """The Yealink's web "user" login (user/user from the factory) gets a long password nobody is shown: before
+    the admin's (one setting, two lines), stable, new with a new provisioning password, hidden in the preview."""
+    main, pbx, op, acme_op, acme, code, pw = phones
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    lines = [ln for ln in cfg.splitlines() if ln.startswith("static.security.user_password = ")]
+    assert [ln.split(" = ")[1].split(":")[0] for ln in lines] == ["user", "admin"]
+    user = lines[0].split(":", 1)[1]
+    assert len(user) >= 20 and user != "user" and "," not in user and ":" not in user
+    assert user == fetch(main, MAC, basic(MAC, pw[MAC])).text.split("user_password = user:")[1].split("\n")[0]
+    row = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}[MAC]
+    assert user not in str(row)
+    preview = op.get(f"/api/pbx/desk-phones/{MAC}/config.cfg").text
+    assert user not in preview and "user_password = user:********" in preview
+    op.post(f"/api/pbx/desk-phones/{MAC}/new-password")
+    new = pbx.get_db().execute("SELECT prov_pass FROM desk_phones WHERE mac = ?", (MAC,)).fetchone()[0]
+    assert user not in fetch(main, MAC, basic(MAC, new)).text

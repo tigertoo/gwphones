@@ -160,3 +160,10 @@ def test_shared_lines_admins_only(world):
     # nobody signs in as a shared line
     r = admin.post("/api/users", json={"email": "sales@acme.example", "name": "Sales", "role": "user", "ext": sales})
     assert r.status_code == 400 and "shared line" in r.json()["detail"]
+
+
+def test_desk_keys_extension_is_digits_only(world):
+    admin = world["client"]("admin")
+    for bad in ("..", "201x", "%2e%2e", "201%2F..%2Fdesk-phones"):
+        assert admin.get(f"/api/desk-keys/{bad}").status_code == 404, bad
+        assert admin.put(f"/api/desk-keys/{bad}", json={"keys": []}).status_code in (404, 405), bad

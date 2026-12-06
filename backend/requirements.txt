@@ -1,4 +1,5 @@
-fastapi==0.115.0
+fastapi==0.135.4
+starlette==0.52.1  # 0.49.1+: CVE-2025-62727 (Range header CPU use in FileResponse)
 uvicorn[standard]==0.30.6
 httpx==0.27.2
 segno==1.6.1

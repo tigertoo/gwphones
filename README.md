@@ -1408,7 +1408,11 @@ portal on 15 November 2026.
 
 Once it has fetched its config the phone's web page login is `admin` with
 the admin password shown under RPS details (the config sets it), not
-`admin`/`admin`. Watch a fetch with
+`admin`/`admin`. Its other web login, `user` (`user`/`user` from the
+factory), gets a long password nobody is shown (derived from the phone's
+provisioning password, like a Cisco's), sent before the admin's: both are
+the one setting, `static.security.user_password`, so a phone that kept
+only the last line would still have the admin's. Watch a fetch with
 `tail -f /var/log/nginx/pbx-prov.access.log /var/log/admin-dashboard/pbx-changes.log`:
 a 401 and "refused … wrong credentials" means the username or password is
 wrong; 10 wrong tries from one IP give a 429 for 10 minutes.

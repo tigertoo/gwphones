@@ -213,6 +213,10 @@ def build_config(conn, phone, agent: Optional[str] = None, fetching: bool = Fals
              "",
              "static.auto_provision.repeat.enable = 1",
              f"static.auto_provision.repeat.minutes = {REPEAT_MINUTES}",
+             # Its web "user" login (user/user from the factory): a long password nobody is shown, as for a
+             # Cisco. Before the admin one: both are this one setting, so if a phone kept only the last line it
+             # would still be the admin's.
+             f"static.security.user_password = user:{yealink_user_password(phone)}",
              f"static.security.user_password = admin:{phone['admin_pass']}",
              # Only Accept Trusted Certificates: checked on the T46G (28.83), which
              # trusts Let's Encrypt's root, so a phone set up with it off turns it on.
@@ -638,6 +642,13 @@ def cisco_admin_password() -> str:
     return "".join(pw)
 
 
+def yealink_user_password(phone) -> str:
+    """A Yealink's web "user" login, made unusable: derived from its provisioning password like
+    cisco_user_password (stable between fetches, new with a new one), with no ':' or ','."""
+    digest = hmac.new(phone["prov_pass"].encode(), b"yealink web user login " + phone["mac"].encode(), hashlib.sha256)
+    return "Aa1-" + base64.b64encode(digest.digest()).decode().translate(str.maketrans("+/=", "-_."))[:24]
+
+
 def cisco_user_password(phone) -> str:
     """The phone's web "user" login, made unusable: its firmware has no switch to turn it off, so it gets a long
     password nobody is ever shown. Derived from the phone's provisioning password (stable from one fetch to the
@@ -881,7 +892,7 @@ def api_desk_phone_config(mac: str):
     body = re.sub(r"^(account\.\d+\.password = ).+$", r"\1********", body, flags=re.M)
     body = re.sub(r"^(static\.firmware\.url = \w+://)[^@/]+@", r"\1********@", body, flags=re.M)
     body = re.sub(r"^(remote_phonebook\.data\.\d\.url = \w+://)[^@/]+@", r"\1********@", body, flags=re.M)
-    body = re.sub(r"^(static\.security\.user_password = admin:).*$", r"\1********", body, flags=re.M)
+    body = re.sub(r"^(static\.security\.user_password = (?:admin|user):).*$", r"\1********", body, flags=re.M)
     return PlainTextResponse(body, headers=_NO_STORE)
 
 

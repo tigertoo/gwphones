@@ -146,18 +146,27 @@ class DeskKeys(BaseModel):
     keys: List[DeskKey]
 
 
+def _ext(ext: str) -> str:
+    """Digits only: the only thing that goes into the gwphones path."""
+    if not re.fullmatch(r"\d{2,6}", ext or ""):
+        raise auth.Refused("Not found.", 404)
+    return ext
+
+
 def _keys_view(r: dict) -> dict:
     return {k: r.get(k) for k in ("ext", "model", "keys_available", "lines_available", "cisco", "keys", "options")}
 
 
 @app.get("/api/desk-keys/{ext}")
 def api_desk_keys(ext: str, request: Request, me: Signed = Depends(signed_in())):
+    ext = _ext(ext)
     _may(me, request, ext)
     return _keys_view(gw.call(me.user, "GET", f"/desk-keys/{ext}"))
 
 
 @app.put("/api/desk-keys/{ext}")
 def api_set_desk_keys(ext: str, req: DeskKeys, request: Request, me: Signed = Depends(signed_in())):
+    ext = _ext(ext)
     mine = _may(me, request, ext)
     if len(req.keys) > 40:
         raise auth.Refused("Too many keys.", 400)
