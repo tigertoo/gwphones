@@ -326,6 +326,12 @@ def build_cisco(conn, phone) -> str:
         put("Admin_Password", phone["admin_pass"])
     put("User_Password", cisco_user_password(phone))  # no web "user" login: see cisco_user_password
     put("User_Password_Prompt", "No")
+    # The phone's screen menus ask for that user password: with its "Default" that was most feature buttons, so
+    # only its Profile Rule asks (Customized), so nobody quietly points a working phone elsewhere. Factory reset
+    # stays open for troubleshooting: it clears the Profile Rule and that password too, so it can be set again.
+    put("Require_Authentication_for_LCD_Menu_Access", "Customized")
+    put("Factory_Reset_Menu", "No")
+    put("Profile_Rule_Menu", "Yes")
     put("Resync_Periodic", REPEAT_MINUTES * 60)
     put("Resync_On_Reset", "Yes")
     # Ireland: GMT, summer time from the last Sunday of March 01:00 to the last Sunday of October 02:00

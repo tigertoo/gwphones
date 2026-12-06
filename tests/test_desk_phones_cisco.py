@@ -186,6 +186,9 @@ def test_no_web_user_login(cisco):
     first = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
     again = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
     assert first["User_Password"] == again["User_Password"] and first["User_Password_Prompt"] == "No"
+    # the screen's menus: only the Profile Rule asks for it; factory reset is open for troubleshooting
+    assert first["Require_Authentication_for_LCD_Menu_Access"] == "Customized"
+    assert first["Factory_Reset_Menu"] == "No" and first["Profile_Rule_Menu"] == "Yes"
     user = first["User_Password"]
     assert deskphones._cisco_password_ok(user) and len(user) >= 20 and user != first["Admin_Password"]
     row = {r["mac"]: r for r in op.get("/api/pbx/desk-phones").json()["phones"]}[CISCO]

@@ -1504,9 +1504,11 @@ console and portal; it replaces the one chosen at first start. Its web "user"
 login can't be turned off on its own (only the whole web server can), so it
 gets a long password nobody is shown (`User_Password`, derived from the
 phone's provisioning password; new with a new one), and the prompt for one
-is off: only admin signs in. Phone-screen menus that ask for the user
-password (Factory Reset, Profile Rule) are then closed to staff; the keypad
-reset still works. The company
+is off: only admin signs in. The phone's screen menus would then all ask
+for it, so only Profile Rule does (Require Authentication for LCD Menu
+Access = Customized): nobody quietly points a working phone elsewhere.
+Factory reset stays open, for troubleshooting: it clears the Profile Rule
+and that password, so staff can set it up again. The company
 directory is its XML Directory Service (Directories > Company directory):
 `/prov/cisco/directory/`, with the phone's own credentials as XML User
 Name / Password, a menu of the same books a Yealink gets (straight to the
