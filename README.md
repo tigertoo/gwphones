@@ -403,6 +403,26 @@ beyond what a model has (`YEALINK_LINE_KEYS`, `CISCO_LINE_KEYS`) are kept
 but not sent. A switched-off or deleted target leaves its key blank, in
 its place. Phones pick changes up at their hourly check or a restart.
 
+**Shared lines:** an extension made as a shared line (`extensions.shared`:
+Sales, Reception; a checkbox when adding one, in the portal or the
+console) is a department's number, not a person's. Admins (and the
+console) put it on desk phones as a **Line** key: on a Yealink an
+account of its own (account 2 up, in key order, as many as the model has:
+`YEALINK_ACCOUNTS`, not yet checked on the phones), its key
+`linekey.N.type = 15`; on a Cisco its line N on key N. Each is TLS with
+SRTP required and `*97` for its voicemail; every unused account or line
+is sent switched off with a blank password, so a removed line stops
+registering. Calls to it ring on every phone (and app) it's on, and calls
+made on its key go out as it. It takes up to `SHARED_MAX_DEVICES` (10)
+devices at once, desk phones at most one fewer. Nobody's portal login can
+be a shared line (inviting, changing a person, Microsoft 365 sync). Its
+do not disturb, forwarding and take-over codes say "not available on this
+line" from its devices (`PBX_SHARED` on its endpoint): its admins set
+those in the portal. Staff see the lines on their phone but can't add,
+move, cover or remove them (the portal sends `keep_lines`, and gwphones
+keeps their lines and refuses any other). To add one to an app, an
+admin sends its setup link (Extensions → the shared line → Phone setup).
+
 **Busy lamps (BLF) and presence:** the portal dialplan has a hint per
 enabled extension (`exten => 201,hint,PJSIP/201` in `[portal-hints]`),
 and each extension's `subscribe_context` points there, so a phone or app

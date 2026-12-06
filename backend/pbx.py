@@ -136,6 +136,10 @@ DND_FAMILY = "DND"
 # [sub-ring-ext] rings them by its ring mode; a desk phone is told from an
 # app by the User-Agent it registered with (DESK_UA_RE).
 MAX_DEVICES = 4
+# A shared line (extensions.shared: Sales, Reception) isn't a person's: it's a line on several desk phones (and
+# apps), so it takes more devices at once. No portal login is bound to it, and do not disturb / forwarding are
+# its admins' to set (in the portal), not any one device's: those codes say "not available on this line" there.
+SHARED_MAX_DEVICES = 10
 RING_MODES = {"all": "Ring all my phones at once",
               "desk_first": "Ring my desk phone first, then my apps too",
               "backup": "Ring my apps only when my desk phone isn't connected"}
@@ -685,6 +689,10 @@ def get_db() -> sqlite3.Connection:
                    "extensions ADD COLUMN ring_mode TEXT NOT NULL DEFAULT 'all'",
                    # its site (sites.id), or none
                    "extensions ADD COLUMN site_id INTEGER",
+                   # a desk phone key: a busy lamp (blf) or a shared line on the phone (line)
+                   "desk_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'blf'",
+                   # a shared line (SHARED_MAX_DEVICES), not a person's extension
+                   "extensions ADD COLUMN shared INTEGER NOT NULL DEFAULT 0",
                    # Yealink RPS (rps.py): the phone's entry there, and how its last sync went
                    "desk_phones ADD COLUMN rps_id TEXT",
                    "desk_phones ADD COLUMN rps_status TEXT NOT NULL DEFAULT ''",
@@ -762,7 +770,7 @@ TENANT_KEYED = {
         enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, vm_pin TEXT,
         vm_email TEXT NOT NULL DEFAULT '', setup_email TEXT NOT NULL DEFAULT '', outbound_cid TEXT NOT NULL DEFAULT '',
         record INTEGER NOT NULL DEFAULT 0, vm_nopin INTEGER NOT NULL DEFAULT 0, ring_mode TEXT NOT NULL DEFAULT 'all',
-        site_id INTEGER, tenant_id INTEGER NOT NULL DEFAULT 1,
+        site_id INTEGER, tenant_id INTEGER NOT NULL DEFAULT 1, shared INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (tenant_id, ext))"""),
     "ring_groups": ("number", """(number TEXT NOT NULL, name TEXT NOT NULL, strategy TEXT NOT NULL DEFAULT 'ringall',
         ring_time INTEGER NOT NULL DEFAULT 25, members TEXT NOT NULL DEFAULT '', voicemail TEXT NOT NULL DEFAULT '',
@@ -1028,6 +1036,8 @@ def build_extensions_conf(conn) -> str:
                 f"named_pickup_group={group}",
                 f"set_var=PBX_EXT={r['ext']}",
                 f"set_var=PBX_TENANT={t.code}"]
+        if r["shared"]:
+            out.append("set_var=PBX_SHARED=1")  # on the endpoint, so nothing a caller sends can set it
         if t.id != MAIN_TENANT:
             out.append(f"context={t.internal}")  # the main tenant's come from the endpoint-ext template
             out.append(f"accountcode={t.code}")  # its calls' CDRs, for billing (the main tenant's: empty)
@@ -1052,7 +1062,9 @@ def build_extensions_conf(conn) -> str:
                 f"password={r['password']}",
                 "",
                 f"[{login}](aor-ext)",
-                f"max_contacts={MAX_DEVICES}  ; a desk phone and its apps together (the template allows one)",
+                (f"max_contacts={SHARED_MAX_DEVICES}  ; a shared line: on several desk phones and apps"
+                 if r["shared"] else
+                 f"max_contacts={MAX_DEVICES}  ; a desk phone and its apps together (the template allows one)"),
                 ""]
     out += _web_guest_endpoint(conn)
     return "\n".join(out)
@@ -1419,25 +1431,28 @@ def _features_context(t: TenantNames) -> List[str]:
     db_key = f"{t.login_prefix}${{ME}}"  # the dialling extension's login: its AstDB key
     me = [" same => n,Set(ME=${PBX_EXT})",
           f' same => n,GotoIf($[${{REGEX("^{t.ext_regex}$" ${{ME}})}}]?:bad)']
-    end = [" same => n,Hangup()", " same => n(bad),Playback(invalid)", " same => n,Hangup()"]
-    out += ["exten => *78,1,Answer()"] + me + [
+    end = [" same => n,Hangup()", " same => n(bad),Playback(invalid)", " same => n,Hangup()",
+           " same => n(shared),Playback(feature-not-avail-line)", " same => n,Hangup()"]
+    # do not disturb and forwarding: a shared line's are set by its admins, not from one of its devices
+    own = me + [' same => n,GotoIf($["${PBX_SHARED}" = "1"]?shared)']
+    out += ["exten => *78,1,Answer()"] + own + [
         f" same => n,Set(DB({DND_FAMILY}/{db_key})=1)",
         " same => n,Playback(do-not-disturb&activated)"] + end
-    out += ["exten => *79,1,Answer()"] + me + [
+    out += ["exten => *79,1,Answer()"] + own + [
         f" same => n,NoOp(${{DB_DELETE({DND_FAMILY}/{db_key})}})",
         " same => n,Playback(do-not-disturb&de-activated)"] + end
     for on, off, key, sound in (("*72", "*73", "always", "call-fwd-unconditional"),
                                 ("*90", "*91", "busy", "call-fwd-on-busy"),
                                 ("*52", "*53", "no_answer", "call-fwd-no-ans")):
         fam = FORWARD_FAMILIES[key]
-        out += [f"exten => _{on}X.,1,Answer()"] + me + [
+        out += [f"exten => _{on}X.,1,Answer()"] + own + [
             " same => n,Set(T=${EXTEN:3})",
             f' same => n,GotoIf($[${{REGEX("{t.forward_re}" ${{T}})}}]?:bad)',
             ' same => n,GotoIf($["${T}" = "${ME}"]?bad)',
             f" same => n,Set(DB({fam}/{db_key})=${{T}})",
             f" same => n,Playback({sound}&activated)",
             " same => n,SayDigits(${T})"] + end
-        out += [f"exten => {off},1,Answer()"] + me + [
+        out += [f"exten => {off},1,Answer()"] + own + [
             f" same => n,NoOp(${{DB_DELETE({fam}/{db_key})}})",
             f" same => n,Playback({sound}&de-activated)"] + end
     # Call pull: the extension's own answered call on another of its devices
@@ -1447,7 +1462,8 @@ def _features_context(t: TenantNames) -> List[str]:
     login = f"{t.login_prefix}${{ME}}"
     # Plain channel variables (PULL_*), not LOCAL(): this isn't a Gosub, and
     # LOCAL() only works in one.
-    out += [f"exten => {PULL_CODE},1,Answer()"] + me + [
+    # not on a shared line: one desk mustn't take another desk's Sales call
+    out += [f"exten => {PULL_CODE},1,Answer()"] + own + [
         f" same => n,Set(PULL_MINE=${{CHANNELS(^PJSIP/{login}-)}})",
         " same => n,Set(PULL_I=1)",
         " same => n,Set(PULL_PEER=)",
@@ -1464,6 +1480,10 @@ def _features_context(t: TenantNames) -> List[str]:
         " same => n,Bridge(${PULL_PEER},x)  ; x: when this ends, the other party is hung up too",
         " same => n,Hangup()",
         " same => n(none),Playback(invalid)",
+        " same => n,Hangup()",
+        " same => n(bad),Playback(invalid)",  # not one of the tenant's extensions
+        " same => n,Hangup()",
+        " same => n(shared),Playback(feature-not-avail-line)",
         " same => n,Hangup()"]
     # Nothing to answer (nothing ringing, or only phones of another site for
     # *8): a short "invalid" rather than the phone showing "Forbidden". A
@@ -2785,7 +2805,7 @@ def api_config():
                             "voicemail_email": r["vm_email"], "setup_email": r["setup_email"],
                             "outbound_cid": r["outbound_cid"], "record": bool(r["record"]),
                             "ring_mode": r["ring_mode"], "site_id": r["site_id"],
-                            "vm_nopin": bool(r["vm_nopin"]),
+                            "vm_nopin": bool(r["vm_nopin"]), "shared": bool(r["shared"]),
                             "created_at": r["created_at"], "updated_at": r["updated_at"]}
                            for r in conn.execute("SELECT * FROM extensions WHERE tenant_id = ? ORDER BY ext", (tid,))],
             "ring_groups": [{"number": r["number"], "name": r["name"], "strategy": r["strategy"],
@@ -2840,6 +2860,7 @@ class ExtensionCreate(BaseModel):
     ext: Optional[str] = None  # next free number if omitted (in its site's block, if it has one)
     name: str
     site_id: Optional[int] = None
+    shared: bool = False  # a shared line (Sales, Reception), not a person's
 
 
 class ExtensionUpdate(BaseModel):
@@ -2869,10 +2890,11 @@ def api_create_extension(req: ExtensionCreate):
             ext = free[0]
         now = _now()
         conn.execute("INSERT INTO extensions (ext, name, password, vm_pin, enabled, created_at, updated_at, tenant_id, "
-                     "site_id) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
-                     (ext, name, secrets.token_urlsafe(24), _new_pin(), now, now, tid, site["id"] if site else None))
+                     "site_id, shared) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                     (ext, name, secrets.token_urlsafe(24), _new_pin(), now, now, tid, site["id"] if site else None,
+                      int(req.shared)))
         conn.commit()
-        result = apply_config(conn, f"Created extension {ext} ({name})")
+        result = apply_config(conn, f"Created {'shared line' if req.shared else 'extension'} {ext} ({name})")
     return {"ext": ext, **result}
 
 
@@ -3161,7 +3183,7 @@ def api_list_extensions():
     numbers its extensions may show on calls out (tenant_caller_ids)."""
     with get_db() as conn:
         rows = conn.execute("SELECT ext, name, enabled, created_at, vm_email, record, vm_nopin, outbound_cid, ring_mode, "
-                            "site_id FROM extensions WHERE tenant_id = ? ORDER BY ext", (current_tenant(),)).fetchall()
+                            "site_id, shared FROM extensions WHERE tenant_id = ? ORDER BY ext", (current_tenant(),)).fetchall()
         sites = {r["id"]: r for r in conn.execute("SELECT * FROM sites WHERE tenant_id = ?", (current_tenant(),))}
         caller_ids = tenant_caller_ids(conn, current_tenant())
         t = tenant_names(conn, current_tenant())
@@ -3169,7 +3191,7 @@ def api_list_extensions():
             "extensions": [{"ext": r["ext"], "name": r["name"], "enabled": bool(r["enabled"]),
                             "created_at": r["created_at"], "vm_email": r["vm_email"], "record": bool(r["record"]),
                             "vm_nopin": bool(r["vm_nopin"]), "outbound_cid": r["outbound_cid"],
-                            "ring_mode": r["ring_mode"], "site_id": r["site_id"],
+                            "ring_mode": r["ring_mode"], "site_id": r["site_id"], "shared": bool(r["shared"]),
                             # what it shows without its own: its site's number, else the main one
                             "default_cid": (sites[r["site_id"]]["number"] if r["site_id"] in sites else "")
                             or caller_ids["default"]} for r in rows],

@@ -140,3 +140,23 @@ def test_desk_keys_staff_own_only_admins_any(world):
     # the main tenant's 203 isn't Acme's: not a key, and not whose keys
     assert admin.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "203"}]}).status_code == 400
     assert admin.get("/api/desk-keys/203").status_code == 404
+
+
+def test_shared_lines_admins_only(world):
+    """Admins make a shared line and put it on a phone; staff can't add, move or remove it (their saves keep
+    it), and nobody's portal login can be a shared line."""
+    ann, admin = world["client"]("ann"), world["client"]("admin")
+    r = admin.post("/api/extensions", json={"name": "Sales", "shared": True})
+    assert r.status_code == 200
+    sales = r.json()["ext"]
+    assert admin.post("/api/desk-phones", json={"mac": MAC, "ext": "201", "model": "T46G"}).status_code == 200
+    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": sales, "kind": "line"}]}).status_code == 400
+    assert admin.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": sales, "kind": "line"}]}).status_code == 200
+    # staff's save: busy lamps around it; the line stays, and can't be covered
+    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "202"}]}).status_code == 400
+    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 3, "target": "202"}]}).status_code == 200
+    keys = {k["position"]: (k["kind"], k["target"]) for k in ann.get("/api/desk-keys/201").json()["keys"]}
+    assert keys == {2: ("line", sales), 3: ("blf", "202")}
+    # nobody signs in as a shared line
+    r = admin.post("/api/users", json={"email": "sales@acme.example", "name": "Sales", "role": "user", "ext": sales})
+    assert r.status_code == 400 and "shared line" in r.json()["detail"]

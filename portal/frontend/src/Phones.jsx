@@ -50,6 +50,7 @@ export function Extensions({ me }) {
             <button className="row-head" onClick={() => setOpen(open === e.ext ? null : e.ext)} aria-expanded={open === e.ext}>
               <span className="ext">{e.ext}</span>
               <span className="grow">{e.name}</span>
+              {e.shared && <span className="tag">Shared line</span>}
               {!e.enabled && <span className="tag tag-off">Off</span>}
               {forwarding[e.ext]?.dnd && <span className="tag">Do not disturb</span>}
               {forwarding[e.ext]?.always && <span className="tag">Forwarded</span>}
@@ -69,13 +70,15 @@ export function Extensions({ me }) {
 function NewExtension({ sites, onMade }) {
   const [name, setName] = useState("");
   const [site, setSite] = useState("");
+  const [shared, setShared] = useState(false);
   const a = useAction();
   const submit = async (ev) => {
     ev.preventDefault();
-    const r = await a.run(() => post("/extensions", { name, site_id: site ? Number(site) : null }),
-      (r) => `Extension ${r.ext} made.`);
+    const r = await a.run(() => post("/extensions", { name, site_id: site ? Number(site) : null, shared }),
+      (r) => shared ? `Shared line ${r.ext} made: put it on desk phones under Desk phones → Keys.` : `Extension ${r.ext} made.`);
     if (r) {
       setName("");
+      setShared(false);
       onMade();
     }
   };
@@ -89,6 +92,9 @@ function NewExtension({ sites, onMade }) {
           {sites.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
         </select>
       )}
+      <label className="check" title="A department's number (Sales, Reception) that sits as a line on several desk phones, not a person's: nobody signs in as it, and only admins set its do not disturb and forwarding.">
+        <input type="checkbox" checked={shared} onChange={(e) => setShared(e.target.checked)} /> Shared line
+      </label>
       <Button busy={a.busy} type="submit">Add</Button>
       {a.show}
     </form>

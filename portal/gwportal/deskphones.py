@@ -139,6 +139,7 @@ app.include_router(router)
 class DeskKey(BaseModel):
     position: int
     target: str
+    kind: str = "blf"
 
 
 class DeskKeys(BaseModel):
@@ -146,7 +147,7 @@ class DeskKeys(BaseModel):
 
 
 def _keys_view(r: dict) -> dict:
-    return {k: r.get(k) for k in ("ext", "model", "keys_available", "keys", "options")}
+    return {k: r.get(k) for k in ("ext", "model", "keys_available", "lines_available", "cisco", "keys", "options")}
 
 
 @app.get("/api/desk-keys/{ext}")
@@ -157,10 +158,12 @@ def api_desk_keys(ext: str, request: Request, me: Signed = Depends(signed_in()))
 
 @app.put("/api/desk-keys/{ext}")
 def api_set_desk_keys(ext: str, req: DeskKeys, request: Request, me: Signed = Depends(signed_in())):
-    _may(me, request, ext)
+    mine = _may(me, request, ext)
     if len(req.keys) > 40:
         raise auth.Refused("Too many keys.", 400)
     _saving(me.user)
-    r = gw.call(me.user, "PUT", f"/desk-keys/{ext}", json={"keys": [k.model_dump() for k in req.keys]})
+    # staff: busy lamps only, around their admins' lines (gwphones keeps those and refuses any other line)
+    r = gw.call(me.user, "PUT", f"/desk-keys/{ext}", json={"keys": [k.model_dump() for k in req.keys],
+                                                           "keep_lines": mine is not None})
     _audit(me, request, "desk phone keys changed", f"{ext}: {len(req.keys)} keys")
     return {"ok": True, **_keys_view(r.data if isinstance(r, gw.Pending) else r)}

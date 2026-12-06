@@ -107,6 +107,11 @@ MAX_LINE_KEYS = 29  # the most any model here has (T48U, T57W); cleared up to th
 # figure only shows too many or too few slots.
 YEALINK_LINE_KEYS = {"T41P": 15, "T46G": 27, "T31P": 2, "T31G": 2, "T33G": 4, "T34W": 4, "T43U": 21, "T44U": 21,
                      "T46U": 27, "T48U": 29, "T53": 21, "T53W": 21, "T54W": 27, "T57W": 29, "T58W": 27}
+# Each Yealink model's SIP accounts (lines), its own included: how many shared lines it can take. Not yet checked
+# on the phones either. A Cisco's lines are its line keys (a line on key N is its line N).
+YEALINK_ACCOUNTS = {"T41P": 6, "T46G": 6, "T31P": 2, "T31G": 2, "T33G": 4, "T34W": 4, "T43U": 12, "T44U": 12,
+                    "T46U": 16, "T48U": 16, "T53": 12, "T53W": 12, "T54W": 16, "T57W": 16, "T58W": 16}
+MAX_ACCOUNTS = 16  # cleared up to this on every Yealink, so a removed line stops registering
 PHONEBOOK_SECONDS = 3600  # how often a phone refreshes its company directory
 PICKUP_PREFIX = "**"  # ** + extension answers that extension's ringing call (pbx.py, feature codes)
 DESKPHONE_BASE_URL = os.environ.get("PBX_DESKPHONE_BASE_URL", "").rstrip("/") or PROVISION_BASE_URL
@@ -222,24 +227,21 @@ def build_config(conn, phone, agent: Optional[str] = None, fetching: bool = Fals
              "local_time.ntp_server1 = pool.ntp.org",
              ""]
     lines += _firmware_lines(conn, phone, agent, fetching)
-    if not e or not e["enabled"]:
-        return "\n".join(lines + ["account.1.enable = 0", ""])
-    name = re.sub(r"[\r\n]", " ", e["name"])
-    login = tenant_names(conn, phone["tenant_id"]).login(e["ext"])
-    lines += ["account.1.enable = 1",
-              f"account.1.label = {name}",
-              f"account.1.display_name = {name}",
-              f"account.1.auth_name = {login}",
-              f"account.1.user_name = {login}",
-              f"account.1.password = {e['password']}",
-              f"account.1.sip_server.1.address = {sip_host_for(phone['tenant_id'])}",
-              f"account.1.sip_server.1.port = {PUBLIC_PORT}",
-              "account.1.sip_server.1.transport_type = 2",  # TLS
-              "account.1.sip_server.1.expires = 300",
-              "account.1.srtp_encryption = 2",  # compulsory, as for the apps
-              f"voice_mail.number.1 = {VOICEMAIL_NUMBER}",
-              ""]
-    return "\n".join(lines + _phonebook_lines(conn, phone, e) + _line_keys(conn, e["ext"], phone["tenant_id"], phone["model"]))
+    off = lambda n: [f"account.{n}.enable = 0", f"account.{n}.user_name = ", f"account.{n}.auth_name = ",
+                     f"account.{n}.password = ", f"account.{n}.label = "]
+    if not e or not e["enabled"]:  # logged out, its lines too
+        return "\n".join(lines + [x for n in range(1, MAX_ACCOUNTS + 1) for x in off(n)] + [""])
+    t = tenant_names(conn, phone["tenant_id"])
+    host = sip_host_for(phone["tenant_id"])
+    lines += _yealink_account(1, e, t.login(e["ext"]), host) + [""]
+    # the shared lines on it (account 2 up, in key order); every other account off, so a removed line goes
+    shared = _phone_lines(conn, e["ext"], phone["tenant_id"], phone["model"])
+    for _, n, line in shared:
+        lines += _yealink_account(n, line, t.login(line["ext"]), host)
+    for n in range(len(shared) + 2, MAX_ACCOUNTS + 1):
+        lines += off(n)
+    return "\n".join(lines + [""] + _phonebook_lines(conn, phone, e)
+                     + _line_keys(conn, e["ext"], phone["tenant_id"], phone["model"], shared))
 
 
 def _phonebook_lines(conn, phone, e) -> list:
@@ -268,6 +270,12 @@ def _phonebook_lines(conn, phone, e) -> list:
     return lines + [""]
 
 
+def accounts_for(model: str) -> int:
+    """A model's lines (SIP accounts), its own included."""
+    m = (model or "").upper()
+    return CISCO_LINE_KEYS.get(m) or YEALINK_ACCOUNTS.get(m) or 1
+
+
 def line_keys_for(model: str) -> int:
     """A model's line keys, its own line included."""
     m = (model or "").upper()
@@ -287,32 +295,74 @@ def chosen_keys(conn, own: str, tenant: int) -> list:
     my_site = me["site_id"] if me else None
     sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
     out = []
-    for k in conn.execute("SELECT k.position, k.target, e.name, e.enabled, e.site_id FROM desk_keys k "
+    for k in conn.execute("SELECT k.position, k.target, k.kind, e.name, e.enabled, e.site_id, e.shared FROM desk_keys k "
                           "LEFT JOIN extensions e ON e.tenant_id = k.tenant_id AND e.ext = k.target "
                           "WHERE k.tenant_id = ? AND k.ext = ? ORDER BY k.position", (tenant, own)):
+        line = k["kind"] == "line"
         other_site = sites.get(k["site_id"], "") if k["site_id"] is not None and k["site_id"] != my_site else ""
-        out.append({"position": k["position"], "target": k["target"], "name": k["name"] or "",
-                    "site": other_site, "label": key_label(k["target"], k["name"] or "", other_site),
-                    "active": bool(k["name"] is not None and k["enabled"])})
+        out.append({"position": k["position"], "target": k["target"], "kind": "line" if line else "blf",
+                    "name": k["name"] or "", "site": "" if line else other_site,
+                    "label": key_label(k["target"], k["name"] or "", "" if line else other_site),
+                    # a line only while its extension is still a shared line
+                    "active": bool(k["name"] is not None and k["enabled"] and (k["shared"] or not line))})
+    return out
+
+
+def _phone_lines(conn, own: str, tenant: int, model: str) -> list:
+    """The shared lines on the phone, in key order, as many as it has lines for (its own is the first):
+    [(key, account number, extensions row)]. On a Cisco a line's number is its key's."""
+    cisco = is_cisco(model)
+    keys, room = line_keys_for(model), accounts_for(model)
+    out = []
+    for k in chosen_keys(conn, own, tenant):
+        if k["kind"] != "line" or not k["active"] or not 2 <= k["position"] <= keys:
+            continue
+        number = k["position"] if cisco else len(out) + 2
+        if number > room:
+            continue
+        e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?", (k["target"], tenant)).fetchone()
+        out.append((k["position"], number, e))
     return out
 
 
 def _key_map(conn, own: str, tenant: int, keys: int) -> dict:
-    """position -> key, for the active chosen keys that fit a phone with this many keys."""
-    return {k["position"]: k for k in chosen_keys(conn, own, tenant) if k["active"] and 2 <= k["position"] <= keys}
+    """position -> busy-lamp key, for the active ones that fit a phone with this many keys."""
+    return {k["position"]: k for k in chosen_keys(conn, own, tenant)
+            if k["kind"] == "blf" and k["active"] and 2 <= k["position"] <= keys}
 
 
-def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
+def _yealink_account(n: int, e, login: str, host: str) -> list:
+    name = re.sub(r"[\r\n]", " ", e["name"])
+    return [f"account.{n}.enable = 1",
+            f"account.{n}.label = {name}",
+            f"account.{n}.display_name = {name}",
+            f"account.{n}.auth_name = {login}",
+            f"account.{n}.user_name = {login}",
+            f"account.{n}.password = {e['password']}",
+            f"account.{n}.sip_server.1.address = {host}",
+            f"account.{n}.sip_server.1.port = {PUBLIC_PORT}",
+            f"account.{n}.sip_server.1.transport_type = 2",  # TLS
+            f"account.{n}.sip_server.1.expires = 300",
+            f"account.{n}.srtp_encryption = 2",  # compulsory, as for the apps
+            f"voice_mail.number.{n} = {VOICEMAIL_NUMBER}"]
+
+
+def _line_keys(conn, own: str, tenant: int, model: str = "", shared: Optional[list] = None) -> list:
     """The keys chosen for the extension (desk_keys), each a busy lamp: lit
     while that one is on a call, flashing while it rings; pressing it calls
     it, or answers it while it rings. Nothing chosen, nothing shown: every
     other key is cleared, so a removed one goes."""
     chosen = _key_map(conn, own, tenant, line_keys_for(model))
+    on_line = {key: n for key, n, _ in (shared or [])}  # key -> its account
     lines = ["features.pickup.blf_visual_enable = 1",
              # its Pick Up for a ringing busy lamp: ** and the extension (pbx.py's **<ext>)
              f"features.pickup.direct_pickup_code = {PICKUP_PREFIX}", ""]
     for n in range(2, MAX_LINE_KEYS + 1):
         k = chosen.get(n)
+        if n in on_line:  # a shared line's key: its account, ringing and calling out on it
+            lines += [f"linekey.{n}.type = 15", f"linekey.{n}.line = {on_line[n]}", f"linekey.{n}.value = ",
+                      f"linekey.{n}.label = "]
+            continue
         if not k:
             lines += [f"linekey.{n}.type = 0", f"linekey.{n}.value = ", f"linekey.{n}.label = "]
             continue
@@ -387,25 +437,43 @@ def build_cisco(conn, phone) -> str:
         put(name, value)
     e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?",
                      (phone["ext"], phone["tenant_id"])).fetchone()
-    for n in range(2, 5):  # one line, the phone's own; its other three lines off
-        put(f"Line_Enable_{n}_", "No")
-    if not e or not e["enabled"]:
+    def line_off(n):
+        for name, value in ((f"Line_Enable_{n}_", "No"), (f"Register_{n}_", "No"), (f"User_ID_{n}_", ""),
+                            (f"Password_{n}_", ""), (f"Auth_ID_{n}_", ""), (f"Proxy_{n}_", "")):
+            put(name, value)
+
+    def line_on(n, row, login):
+        line_name = re.sub(r"[\r\n]", " ", row["name"])
+        for key, value in ((f"Line_Enable_{n}_", "Yes"), (f"Display_Name_{n}_", line_name),
+                           (f"User_ID_{n}_", login), (f"Auth_ID_{n}_", login), (f"Password_{n}_", row["password"]),
+                           (f"Proxy_{n}_", f"{host}:{PUBLIC_PORT}"), (f"Register_{n}_", "Yes"),
+                           (f"Register_Expires_{n}_", 300), (f"Use_DNS_SRV_{n}_", "No"), (f"SIP_Transport_{n}_", "TLS"),
+                           (f"TLS_Name_Validate_{n}_", "Yes"),
+                           (f"Secure_Call_Option_{n}_", "Required"),  # SRTP, compulsory as for the apps and Yealinks
+                           (f"Extension_{n}_", str(n)), (f"Short_Name_{n}_", line_name[:40]),
+                           (f"Extended_Function_{n}_", "")):
+            put(key, value)
+
+    host = sip_host_for(phone["tenant_id"])
+    if not e or not e["enabled"]:  # logged out, its lines too
+        for n in range(2, keys + 1):
+            line_off(n)
         for name, value in (("Line_Enable_1_", "No"), ("Register_1_", "No"), ("User_ID_1_", ""), ("Password_1_", ""),
                             ("Auth_ID_1_", ""), ("Proxy_1_", ""), ("Station_Display_Name", "")):
             put(name, value)
         return _cisco_xml(root)
     name = re.sub(r"[\r\n]", " ", e["name"])
-    login = tenant_names(conn, phone["tenant_id"]).login(e["ext"])
-    host = sip_host_for(phone["tenant_id"])
-    for key, value in (("Station_Display_Name", name), ("Line_Enable_1_", "Yes"), ("Display_Name_1_", name),
-                       ("User_ID_1_", login), ("Auth_ID_1_", login), ("Password_1_", e["password"]),
-                       ("Proxy_1_", f"{host}:{PUBLIC_PORT}"), ("Register_1_", "Yes"), ("Register_Expires_1_", 300),
-                       ("Use_DNS_SRV_1_", "No"), ("SIP_Transport_1_", "TLS"), ("TLS_Name_Validate_1_", "Yes"),
-                       ("Secure_Call_Option_1_", "Required"),  # SRTP, compulsory as for the apps and the Yealinks
-                       ("Extension_1_", "1"), ("Short_Name_1_", name), ("Extended_Function_1_", "")):
-        put(key, value)
+    t = tenant_names(conn, phone["tenant_id"])
+    put("Station_Display_Name", name)
+    line_on(1, e, t.login(e["ext"]))
+    # a shared line on key N is the phone's line N (registered on its own); every other line off
+    lines_on = {n: row for _, n, row in _phone_lines(conn, e["ext"], phone["tenant_id"], phone["model"])}
     chosen = _key_map(conn, e["ext"], phone["tenant_id"], keys)
     for n in range(2, keys + 1):
+        if n in lines_on:
+            line_on(n, lines_on[n], t.login(lines_on[n]["ext"]))
+            continue
+        line_off(n)
         k = chosen.get(n)
         put(f"Extension_{n}_", "Disabled")
         if not k:  # cleared, so a removed key goes
@@ -418,8 +486,8 @@ def build_cisco(conn, phone) -> str:
         # about (what it dials, and whose state it looks for in the updates), both the watched extension. With
         # usr=$USER (the phone's own login) a CP-6861 dialled itself and ignored every update (amber, flashing).
         # $PROXY is line 1's server and port, so it all goes where line 1 registers, over TLS.
-        t = k["target"]
-        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={t}@$PROXY;usr={t}@$PROXY;nme={label}")
+        watched = k["target"]
+        put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={watched}@$PROXY;usr={watched}@$PROXY;nme={label}")
     return _cisco_xml(root)
 
 
@@ -802,7 +870,7 @@ def api_desk_phone_config(mac: str):
         if is_cisco(phone["model"]):
             body = build_cisco(conn, phone)
     if is_cisco(phone["model"]):
-        body = re.sub(r"<Password_1_>[^<]*</Password_1_>", "<Password_1_>********</Password_1_>", body)
+        body = re.sub(r"<(Password_\d+_)>[^<]*</Password_\d+_>", r"<\1>********</\1>", body)
         body = re.sub(r"--pwd [^\]]+\]", "--pwd ********]", body)
         body = re.sub(r"<Admin_Password>[^<]*</Admin_Password>", "<Admin_Password>********</Admin_Password>", body)
         body = re.sub(r"<XML_Password>[^<]*</XML_Password>", "<XML_Password>********</XML_Password>", body)
@@ -810,7 +878,7 @@ def api_desk_phone_config(mac: str):
         return Response(body, media_type="text/xml", headers=_NO_STORE)
     with get_db() as conn:
         body = build_config(conn, phone, phone["last_fetch_agent"])
-    body = re.sub(r"^(account\.1\.password = ).*$", r"\1********", body, flags=re.M)
+    body = re.sub(r"^(account\.\d+\.password = ).+$", r"\1********", body, flags=re.M)
     body = re.sub(r"^(static\.firmware\.url = \w+://)[^@/]+@", r"\1********@", body, flags=re.M)
     body = re.sub(r"^(remote_phonebook\.data\.\d\.url = \w+://)[^@/]+@", r"\1********@", body, flags=re.M)
     body = re.sub(r"^(static\.security\.user_password = admin:).*$", r"\1********", body, flags=re.M)
@@ -858,23 +926,30 @@ def prov_phonebook(name: str, request: Request):
 class DeskKey(BaseModel):
     position: int
     target: str
+    kind: str = "blf"  # a busy lamp, or "line": a shared line on the phone (admins only)
 
 
 class DeskKeysRequest(BaseModel):
     keys: List[DeskKey]
+    # Set by the portal for staff (never from their browser): their keys are busy lamps only, around the lines
+    # their admins put on their phone, which stay as they are.
+    keep_lines: bool = False
 
 
 def _desk_keys_view(conn, ext: str, tenant: int) -> dict:
     phone = conn.execute("SELECT model FROM desk_phones WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone()
     sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
     me = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone()
-    options = [{"ext": r["ext"], "name": r["name"],
+    options = [{"ext": r["ext"], "name": r["name"], "shared": bool(r["shared"]),
                 "site": sites.get(r["site_id"], "") if r["site_id"] is not None and r["site_id"] != me["site_id"] else ""}
-               for r in conn.execute("SELECT ext, name, site_id FROM extensions WHERE tenant_id = ? AND enabled = 1 "
+               for r in conn.execute("SELECT ext, name, site_id, shared FROM extensions WHERE tenant_id = ? AND enabled = 1 "
                                      "AND ext != ? ORDER BY ext", (tenant, ext))]
-    return {"ext": ext, "model": phone["model"] if phone else "",
+    model = phone["model"] if phone else ""
+    return {"ext": ext, "model": model,
             # the keys this phone has besides its own line (key 1); with no phone, as many as any model has
-            "keys_available": (line_keys_for(phone["model"]) if phone else MAX_LINE_KEYS) - 1,
+            "keys_available": (line_keys_for(model) if phone else MAX_LINE_KEYS) - 1,
+            # the shared lines it can take besides its own (a Cisco's line N is on key N)
+            "lines_available": accounts_for(model) - 1 if phone else 0, "cisco": is_cisco(model),
             "keys": chosen_keys(conn, ext, tenant), "options": options}
 
 
@@ -891,11 +966,16 @@ def api_desk_keys(ext: str):
 def api_set_desk_keys(ext: str, req: DeskKeysRequest):
     """Replaces the extension's keys. Any of the tenant's extensions, never its own or another tenant's. Kept
     even beyond what its phone has (a bigger model shows them); the phone picks them up at its next check."""
+    from pbx import SHARED_MAX_DEVICES
     tenant = current_tenant()
     if len(req.keys) > MAX_LINE_KEYS - 1:
         raise HTTPException(400, f"At most {MAX_LINE_KEYS - 1} keys.")
     seen = set()
     for k in req.keys:
+        if k.kind not in ("blf", "line"):
+            raise HTTPException(400, "A key is a busy lamp or a line.")
+        if k.kind == "line" and req.keep_lines:
+            raise HTTPException(400, "Only your admins can put a line on your phone.")
         if not 2 <= k.position <= MAX_LINE_KEYS:
             raise HTTPException(400, f"Keys are numbered 2 to {MAX_LINE_KEYS} (key 1 is the phone's own line).")
         if k.position in seen:
@@ -904,18 +984,42 @@ def api_set_desk_keys(ext: str, req: DeskKeysRequest):
     with _lock, get_db() as conn:
         if not conn.execute("SELECT 1 FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tenant)).fetchone():
             raise HTTPException(404, "Extension not found.")
-        known = {r["ext"] for r in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tenant,))}
-        current = {k["position"]: k["target"] for k in chosen_keys(conn, ext, tenant)}
+        known = {r["ext"]: bool(r["shared"]) for r in conn.execute("SELECT ext, shared FROM extensions WHERE tenant_id = ?",
+                                                                   (tenant,))}
+        existing = chosen_keys(conn, ext, tenant)
+        current = {(k["position"], k["kind"]): k["target"] for k in existing}
+        kept_lines = {k["position"] for k in existing if k["kind"] == "line"} if req.keep_lines else set()
+        lines = set()
         for k in req.keys:
             target = k.target.strip()
             if target == ext:
                 raise HTTPException(400, "Key 1 is already your own line.")
+            if k.position in kept_lines:
+                raise HTTPException(400, f"Key {k.position} is a line your admins put there.")
+            unchanged = current.get((k.position, k.kind)) == target
             # one that's gone may stay where it was (blank until it's back), but can't be newly chosen
-            if target not in known and current.get(k.position) != target:
+            if target not in known and not unchanged:
                 raise HTTPException(400, f"There's no extension {target[:10]}.")
-        conn.execute("DELETE FROM desk_keys WHERE tenant_id = ? AND ext = ?", (tenant, ext))
-        conn.executemany("INSERT INTO desk_keys (tenant_id, ext, position, target) VALUES (?, ?, ?, ?)",
-                         [(tenant, ext, k.position, k.target.strip()) for k in req.keys])
+            if k.kind == "line":
+                if not known.get(target) and not unchanged:
+                    raise HTTPException(400, f"{target[:10]} isn't a shared line: only a shared line (Sales, "
+                                             "Reception) can be a line on someone's phone.")
+                if target in lines:
+                    raise HTTPException(400, f"{target[:10]} is on this phone twice.")
+                lines.add(target)
+                elsewhere = conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM desk_keys WHERE tenant_id = ? AND kind = 'line' AND target = ? AND ext != ?)"
+                    " + (SELECT COUNT(*) FROM desk_phones WHERE tenant_id = ? AND ext = ?)",
+                    (tenant, target, ext, tenant, target)).fetchone()[0]
+                if not unchanged and elsewhere + 1 > SHARED_MAX_DEVICES - 1:  # room for an app too
+                    raise HTTPException(409, f"{target[:10]} is already on {elsewhere} desk phones: at most "
+                                             f"{SHARED_MAX_DEVICES - 1}.")
+        if req.keep_lines:
+            conn.execute("DELETE FROM desk_keys WHERE tenant_id = ? AND ext = ? AND kind != 'line'", (tenant, ext))
+        else:
+            conn.execute("DELETE FROM desk_keys WHERE tenant_id = ? AND ext = ?", (tenant, ext))
+        conn.executemany("INSERT INTO desk_keys (tenant_id, ext, position, target, kind) VALUES (?, ?, ?, ?, ?)",
+                         [(tenant, ext, k.position, k.target.strip(), k.kind) for k in req.keys])
         conn.commit()
         changes_log.info(f"Desk phone keys for {ext} (tenant {tenant}): {len(req.keys)} chosen")
         return {"ok": True, **_desk_keys_view(conn, ext, tenant)}

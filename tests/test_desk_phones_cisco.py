@@ -204,3 +204,24 @@ def test_no_web_user_login(cisco):
     op.post(f"/api/pbx/desk-phones/{CISCO}/new-password")
     new = pbx.get_db().execute("SELECT prov_pass FROM desk_phones WHERE mac = ?", (CISCO,)).fetchone()[0]
     assert profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, new)).text)["User_Password"] != user
+
+
+def test_shared_line_on_a_cisco(cisco):
+    """A shared line on key N is the Cisco's line N: registered over TLS with SRTP required, hidden in the
+    preview; removed, the line is off and its password blank."""
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    assert op.post("/api/pbx/extensions", json={"ext": "250", "name": "Sales", "shared": True}).status_code == 200
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": 3, "target": "250", "kind": "line"},
+                                                           {"position": 2, "target": "202"}]}).status_code == 200
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    sales = pbx.get_db().execute("SELECT password FROM extensions WHERE tenant_id = 1 AND ext = '250'").fetchone()[0]
+    assert p["Line_Enable_3_"] == "Yes" and p["User_ID_3_"] == "250" and p["Password_3_"] == sales
+    assert p["SIP_Transport_3_"] == "TLS" and p["Secure_Call_Option_3_"] == "Required" and p["Register_3_"] == "Yes"
+    assert p["Extension_3_"] == "3" and p["Short_Name_3_"] == "Sales" and p["Extended_Function_3_"] == ""
+    assert p["Line_Enable_2_"] == "No" and "sub=202@$PROXY" in p["Extended_Function_2_"]
+    assert p["Line_Enable_4_"] == "No" and p["Password_4_"] == ""
+    preview = op.get(f"/api/pbx/desk-phones/{CISCO}/config.cfg").text
+    assert sales not in preview and "<Password_3_>********</Password_3_>" in preview
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": []}).status_code == 200
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    assert p["Line_Enable_3_"] == "No" and p["Password_3_"] == "" and p["Extension_3_"] == "Disabled"

@@ -39,7 +39,7 @@ function ExtSelect({ exts, value, onChange }) {
   return (
     <select value={value || ""} onChange={(e) => onChange(e.target.value)} aria-label="Extension">
       <option value="">Choose an extension…</option>
-      {exts.map((e) => <option key={e.ext} value={e.ext}>{e.ext} {e.name}</option>)}
+      {exts.filter((e) => !e.shared || e.ext === value).map((e) => <option key={e.ext} value={e.ext}>{e.ext} {e.name}</option>)}
     </select>
   );
 }

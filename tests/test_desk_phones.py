@@ -2,6 +2,7 @@
 MAC, the phone's tenant's login and hostname, busy lamps for its own
 tenant's extensions only."""
 import base64
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -89,7 +90,8 @@ def test_disabled_extension_logs_the_phone_out(phones):
     main, pbx, op, acme_op, acme, code, pw = phones
     assert op.put("/api/pbx/extensions/201", json={"name": "T1 201", "enabled": False}).status_code == 200
     cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
-    assert "account.1.enable = 0" in cfg and "account.1.password" not in cfg
+    assert "account.1.enable = 0" in cfg and "account.1.password = \n" in cfg  # blank: wiped from the phone too
+    assert not re.search(r"account\.\d+\.password = \S", cfg)
 
 
 def test_each_tenant_sees_its_own_phones(phones):
@@ -213,3 +215,45 @@ def test_chosen_keys_rules(phones):
     assert put(op, "299", [(2, "202")]).status_code == 200
     assert op.delete("/api/pbx/extensions/299").status_code == 200
     assert pbx.get_db().execute("SELECT COUNT(*) FROM desk_keys WHERE tenant_id = 1 AND ext = '299'").fetchone()[0] == 0
+
+
+def test_shared_lines(phones):
+    """A shared line on a desk phone is an account of its own (TLS, SRTP, voicemail), on its key; only a shared
+    line can be one; a removed line's account is switched off; its password is hidden in the preview."""
+    main, pbx, op, acme_op, acme, code, pw = phones
+    assert op.post("/api/pbx/extensions", json={"ext": "250", "name": "Sales", "shared": True}).status_code == 200
+
+    def put(keys, **extra):
+        return op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": p, "target": t, "kind": k} for p, t, k in keys],
+                                                      **extra})
+    assert put([(2, "202", "line")]).status_code == 400  # a person's extension isn't a line
+    assert put([(2, "250", "line"), (3, "250", "line")]).status_code == 400  # twice
+    assert put([(2, "250", "line"), (3, "202", "blf")]).status_code == 200
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    sales = pbx.get_db().execute("SELECT password FROM extensions WHERE tenant_id = 1 AND ext = '250'").fetchone()[0]
+    assert "account.2.enable = 1" in cfg and "account.2.user_name = 250" in cfg and f"account.2.password = {sales}" in cfg
+    assert "account.2.sip_server.1.transport_type = 2" in cfg and "account.2.srtp_encryption = 2" in cfg
+    assert "voice_mail.number.2 = *97" in cfg and "account.3.enable = 0" in cfg and "account.16.enable = 0" in cfg
+    assert "linekey.2.type = 15" in cfg and "linekey.2.line = 2" in cfg and "linekey.3.value = 202" in cfg
+    preview = op.get(f"/api/pbx/desk-phones/{MAC}/config.cfg").text
+    assert sales not in preview and "account.2.password = ********" in preview
+    # staff (keep_lines): busy lamps only, around the line, which stays
+    assert put([(2, "250", "line")], keep_lines=True).status_code == 400
+    assert put([(2, "203", "blf")], keep_lines=True).status_code == 400  # over the line
+    assert put([(4, "203", "blf")], keep_lines=True).status_code == 200  # 202's lamp gone, the line kept
+    keys = {k["position"]: (k["kind"], k["target"]) for k in op.get("/api/pbx/desk-keys/201").json()["keys"]}
+    assert keys == {2: ("line", "250"), 4: ("blf", "203")}
+    # removed by an admin: its account off, the password gone from the phone's settings
+    assert put([(4, "203", "blf")]).status_code == 200
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "account.2.enable = 0" in cfg and sales not in cfg and "linekey.2.type = 0" in cfg
+    # the Asterisk side: more devices for it, and do not disturb / forwarding / take-over not from its devices
+    with pbx.get_db() as conn:
+        conf, plan = pbx.build_extensions_conf(conn), pbx.build_portal_dialplan(conn)
+    sales_conf = conf.split("[250]")[1].split("\n[")[0]
+    assert "set_var=PBX_SHARED=1" in sales_conf
+    assert f"max_contacts={pbx.SHARED_MAX_DEVICES}" in conf.split("[250](aor-ext)")[1].split("\n\n")[0]
+    assert f"max_contacts={pbx.MAX_DEVICES}" in conf.split("[201](aor-ext)")[1].split("\n\n")[0]
+    assert "PBX_SHARED=1" not in conf.split("[201]")[1].split("\n[")[0]
+    dnd = plan.split("exten => *78,1,Answer()")[1].split("exten =>")[0]
+    assert '"${PBX_SHARED}" = "1"]?shared' in dnd and "feature-not-avail-line" in plan

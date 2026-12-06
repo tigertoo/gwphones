@@ -171,7 +171,7 @@ function PhoneItem({ p, data, exts, taken, name, onChange }) {
             <Button kind="danger" onClick={() => setMode(mode === "remove" ? null : "remove")}>Remove</Button>
           </div>
           {mode === "config" && config !== null && <pre className="config small">{config}</pre>}
-          {mode === "keys" && <div className="card"><DeskKeys ext={p.ext} ownName={name(p.ext)} /></div>}
+          {mode === "keys" && <div className="card"><DeskKeys ext={p.ext} ownName={name(p.ext)} admin /></div>}
           {mode === "change" && <PhoneEditor data={data} exts={exts} taken={taken} p={p}
             onDone={() => { setMode(null); onChange(); }} onCancel={() => setMode(null)} />}
           {mode === "remove" && (
