@@ -298,7 +298,8 @@ def _line_keys(conn, own: str, tenant: int) -> list:
 # A <flat-profile> whose elements are the phone's own setting names (spaces to underscores, _N_ for a line or
 # key), as its web page shows them; the CP-6861 ignores names it doesn't know, so every one here was checked on it.
 # Built with ElementTree: an extension's name (from Microsoft 365) with & or < can't break the file.
-# Not for Cisco (yet): firmware upgrades (to build when a newer 68xx release can be tested). Its web-page admin
+# The company directory is its XML Directory Service (directory.cisco_*). Not for Cisco (yet): firmware upgrades
+# (to build when a newer 68xx release can be tested). Its web-page admin
 # password is gwphones' own, as for a Yealink (Admin_Password, one its firmware's rules accept).
 
 def _cisco_codes() -> dict:
@@ -338,6 +339,11 @@ def build_cisco(conn, phone) -> str:
     # What line keys may do (Voice > Att Console > General). The CP-6861 came with "sd;" (speed dial only): a
     # busy-lamp key was then a "User Error" (amber, an error tone when pressed, updates ignored).
     put("Customizable_PLK_Options", "sd;blf;cp;")
+    # the company directory (Directories key > Company directory): gwphones' books, with the phone's own login
+    put("XML_Directory_Service_Name", "Company directory")
+    put("XML_Directory_Service_URL", server_url(phone["tenant_id"], "cisco") + "directory/")
+    put("XML_User_Name", phone["mac"])
+    put("XML_Password", phone["prov_pass"])
     for name, value in _cisco_codes().items():
         put(name, value)
     e = conn.execute("SELECT * FROM extensions WHERE ext = ? AND tenant_id = ?",
@@ -749,6 +755,7 @@ def api_desk_phone_config(mac: str):
         body = re.sub(r"<Password_1_>[^<]*</Password_1_>", "<Password_1_>********</Password_1_>", body)
         body = re.sub(r"--pwd [^\]]+\]", "--pwd ********]", body)
         body = re.sub(r"<Admin_Password>[^<]*</Admin_Password>", "<Admin_Password>********</Admin_Password>", body)
+        body = re.sub(r"<XML_Password>[^<]*</XML_Password>", "<XML_Password>********</XML_Password>", body)
         return Response(body, media_type="text/xml", headers=_NO_STORE)
     with get_db() as conn:
         body = build_config(conn, phone, phone["last_fetch_agent"])
@@ -793,6 +800,66 @@ def prov_phonebook(name: str, request: Request):
             return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
         body = directory.book_xml(conn, phone["tenant_id"], books[n - 1])
     return Response(body, media_type="application/xml", headers=_NO_STORE)
+
+
+def _directory_phone(request: Request, what: str):
+    """(phone, None) for a request with a phone's own credentials, under its own tenant's address; else
+    (None, the response): a 401 to ask for them, 429 after too many wrong ones."""
+    ip = _client_ip(request)
+    if _too_many(ip):
+        return None, Response("Too many attempts. Try again later.", status_code=429, media_type="text/plain",
+                              headers={**_NO_STORE, "Retry-After": str(FAILURE_WINDOW)})
+    creds = _credentials(request)
+    if not creds:
+        return None, _challenge(ip, counts=False)
+    user, password = creds
+    with get_db() as conn:
+        phone = conn.execute("SELECT * FROM desk_phones WHERE mac = ?", (user,)).fetchone()
+        if not phone or not hmac.compare_digest(password.encode(), phone["prov_pass"].encode()) \
+                or _host_refused(conn, request, phone["tenant_id"]):
+            changes_log.info(f"{what} refused from {ip}: wrong credentials")
+            return None, _challenge(ip)
+    return phone, None
+
+
+def _cisco_books(conn, phone):
+    import directory
+    e = conn.execute("SELECT site_id FROM extensions WHERE ext = ? AND tenant_id = ?",
+                     (phone["ext"], phone["tenant_id"])).fetchone()
+    return directory.books(conn, phone["tenant_id"], e["site_id"] if e else None)
+
+
+@cisco_public_router.get("/directory/")
+def prov_cisco_directory(request: Request):
+    """A Cisco's XML Directory Service: a menu of its company directory's books (directory.books), or the one
+    book itself; the phone's own credentials (XML User Name / Password)."""
+    import directory
+    phone, refused = _directory_phone(request, "Cisco directory")
+    if refused:
+        return refused
+    base = server_url(phone["tenant_id"], "cisco") + "directory"
+    with get_db() as conn:
+        books = _cisco_books(conn, phone)
+        body = (directory.cisco_book_xml(conn, phone["tenant_id"], books[0], 1, f"{base}/1") if len(books) == 1
+                else directory.cisco_menu_xml(books, base))
+    return Response(body, media_type="text/xml", headers=_NO_STORE)
+
+
+@cisco_public_router.get("/directory/{n}")
+def prov_cisco_directory_book(n: str, request: Request, page: int = 1):
+    import directory
+    phone, refused = _directory_phone(request, f"Cisco directory {n}")
+    if refused:
+        return refused
+    if not re.fullmatch(r"[1-9]", n):
+        return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
+    with get_db() as conn:
+        books = _cisco_books(conn, phone)
+        if int(n) > len(books):
+            return Response("Not found.", status_code=404, media_type="text/plain", headers=_NO_STORE)
+        url = server_url(phone["tenant_id"], "cisco") + f"directory/{n}"
+        body = directory.cisco_book_xml(conn, phone["tenant_id"], books[int(n) - 1], page, url)
+    return Response(body, media_type="text/xml", headers=_NO_STORE)
 
 
 @public_router.get("/firmware/{name}")

@@ -1497,9 +1497,18 @@ extension, not the phone's own login, or the key dials itself and ignores the up
 must also allow busy lamps on line keys, `Customizable_PLK_Options` `sd;blf;cp;`) for the same extensions a
 Yealink gets. The phone's own forwarding and do-not-disturb codes are
 cleared so `*72`, `*78` etc. reach the server; pickup is `**` (and `*8`
-for any ringing extension); `*97`/`*98` stay voicemail. Not for Cisco yet:
-firmware upgrades and the company directory; the phone keeps the admin
-password set on it at first start.
+for any ringing extension); `*97`/`*98` stay voicemail. Its web page's admin
+password is gwphones' own (`Admin_Password`, always with upper and lower
+case, a digit and a symbol, which its firmware wants), shown in the
+console and portal; it replaces the one chosen at first start. The company
+directory is its XML Directory Service (Directories > Company directory):
+`/prov/cisco/directory/`, with the phone's own credentials as XML User
+Name / Password, a menu of the same books a Yealink gets (straight to the
+list when there's one), each a `CiscoIPPhoneDirectory` of 32 entries a page
+with Next and Previous; a mobile or direct number is an entry of its own.
+Incoming caller names come from the server, as for any phone. Not for
+Cisco yet: firmware upgrades (to build when a newer 68xx release can be
+tested as a real upgrade).
 
 ### Alert calls (`backend/alerts.py`)
 

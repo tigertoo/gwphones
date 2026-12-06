@@ -136,3 +136,44 @@ def test_admin_password(cisco):
     assert r.status_code == 200
     assert deskphones._cisco_password_ok(pbx.get_db().execute(
         "SELECT admin_pass FROM desk_phones WHERE mac = '345da871cee1'").fetchone()[0])
+
+
+def test_company_directory(cisco, monkeypatch):
+    """The Cisco's XML Directory Service: gwphones' books with the phone's own login, paged, names escaped."""
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    import directory
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    assert p["XML_Directory_Service_URL"] == deskphones.server_url(1, "cisco") + "directory/"
+    assert p["XML_User_Name"] == CISCO and p["XML_Password"] == pw[CISCO]
+    assert "<XML_Password>********</XML_Password>" in op.get(f"/api/pbx/desk-phones/{CISCO}/config.cfg").text
+    # only with the phone's own credentials
+    assert fetch(main, "/prov/cisco/directory/").status_code == 401
+    assert fetch(main, "/prov/cisco/directory/", basic(CISCO, "wrong")).status_code == 401
+    deskphones._failures.clear()
+    with pbx.get_db() as conn:
+        conn.execute("UPDATE extensions SET name = ? WHERE tenant_id = 1 AND ext = '202'", ("O'Brien & <Sons>",))
+        conn.execute("INSERT INTO directory_extras (tenant_id, ext, mobile, ddi, department) VALUES (1, '202', "
+                     "'0871234567', '061123456', 'Sales')")
+        conn.commit()
+    r = fetch(main, "/prov/cisco/directory/", basic(CISCO, pw[CISCO]))
+    root = ET.fromstring(r.text)  # well-formed, whatever the names
+    assert r.status_code == 200 and root.tag == "CiscoIPPhoneDirectory"  # one book: straight to it
+    entries = [(e.findtext("Name"), e.findtext("Telephone")) for e in root.findall("DirectoryEntry")]
+    assert ("O'Brien & <Sons> - Sales", "202") in entries and ("O'Brien & <Sons> (mobile)", "0871234567") in entries
+    assert ("O'Brien & <Sons> (direct)", "061123456") in entries
+    assert all(t != "201" or n for n, t in entries) and not any("Acme" in n for n, t in entries)
+    keys = [k.findtext("Name") for k in root.findall("SoftKeyItem")]
+    assert keys == ["Dial", "Exit"]  # one page
+    # the other tenant's Cisco sees only its own tenant
+    acme_dir = ET.fromstring(fetch(main, "/prov/cisco/directory/", basic(CISCO2, pw[CISCO2])).text)
+    assert "O'Brien" not in ET.tostring(acme_dir, encoding="unicode")
+    # paging: two a page here
+    monkeypatch.setattr(directory, "CISCO_PAGE", 2)
+    first = ET.fromstring(fetch(main, "/prov/cisco/directory/1", basic(CISCO, pw[CISCO])).text)
+    assert len(first.findall("DirectoryEntry")) == 2 and first.findtext("Title").endswith("(1/3)")
+    nxt = {k.findtext("Name"): k.findtext("URL") for k in first.findall("SoftKeyItem")}
+    assert nxt["Next"].endswith("/prov/cisco/directory/1?page=2") and "Previous" not in nxt
+    second = ET.fromstring(fetch(main, "/prov/cisco/directory/1?page=2", basic(CISCO, pw[CISCO])).text)
+    keys = {k.findtext("Name"): k.findtext("URL") for k in second.findall("SoftKeyItem")}
+    assert keys["Previous"].endswith("?page=1") and keys["Next"].endswith("?page=3")
+    assert fetch(main, "/prov/cisco/directory/9", basic(CISCO, pw[CISCO])).status_code == 404

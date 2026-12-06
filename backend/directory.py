@@ -11,7 +11,8 @@ into the dialplan; the main tenant's [portal-cnam]).
 
 The phone book is served like the phone's settings: /prov/yealink/
 phonebook/<n>.xml, with the phone's own credentials, under its own
-tenant's address only.
+tenant's address only. A Cisco gets the same books through its XML Directory
+Service: /prov/cisco/directory (a menu of them) and /prov/cisco/directory/<n>.
 """
 import re
 from typing import Dict, List, Optional
@@ -113,6 +114,87 @@ def book_xml(conn, tenant: int, book: dict) -> str:
             out.append(f'    <Telephone label="Direct">{escape(e["ddi"])}</Telephone>')
         out.append("  </DirectoryEntry>")
     return "\n".join(out + ["</YealinkIPPhoneDirectory>", ""])
+
+
+# -- Cisco (6800 MPP): its one XML Directory Service --------------------------------------------------------
+# A CiscoIPPhoneMenu of the same books (straight to the list when there's one), each a CiscoIPPhoneDirectory of
+# CISCO_PAGE entries a page (older Cisco XML takes 32), with Next / Previous softkeys. A Cisco entry holds one
+# number, so a person's mobile and direct number are entries of their own. Built with ElementTree: names from
+# Microsoft 365 or Contacts can't break it.
+CISCO_PAGE = 32
+
+
+def cisco_rows(conn, tenant: int, book: dict) -> List[tuple]:
+    """(name, number) for a book, in the order shown."""
+    if book["site"] == "contacts":
+        out = []
+        for c in contacts(conn, tenant):
+            label = contact_label(c)
+            for key, tag in (("work", ""), ("mobile", " (mobile)"), ("other", " (other)")):
+                if c[key]:
+                    out.append((f"{label}{tag}", c[key]))
+        return out
+    sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
+    show_site = book["site"] == "all" and bool(sites)
+    out = []
+    for e in entries(conn, tenant):
+        if book["site"] != "all" and e["site_id"] != book["site"]:
+            continue
+        name = clean_text(e["name"], 40)
+        label = " - ".join(x for x in (name, e["department"], sites.get(e["site_id"], "") if show_site else "") if x)
+        out.append((label, e["ext"]))
+        if e["mobile"]:
+            out.append((f"{name} (mobile)", e["mobile"]))
+        if e["ddi"]:
+            out.append((f"{name} (direct)", e["ddi"]))
+    return out
+
+
+def _cisco_doc(root) -> str:
+    import xml.etree.ElementTree as ET
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def cisco_menu_xml(books_: List[dict], base: str) -> str:
+    """The books to choose from; base is the directory's address, e.g. https://host/prov/cisco/directory."""
+    import xml.etree.ElementTree as ET
+    root = ET.Element("CiscoIPPhoneMenu")
+    ET.SubElement(root, "Title").text = "Company directory"
+    ET.SubElement(root, "Prompt").text = "Choose a list"
+    for n, b in enumerate(books_, start=1):
+        item = ET.SubElement(root, "MenuItem")
+        ET.SubElement(item, "Name").text = b["name"]
+        ET.SubElement(item, "URL").text = f"{base}/{n}"
+    return _cisco_doc(root)
+
+
+def cisco_book_xml(conn, tenant: int, book: dict, page: int, url: str) -> str:
+    """One page of a book; url is that book's address (pages are url?page=N)."""
+    import xml.etree.ElementTree as ET
+    page_size = CISCO_PAGE
+    rows = cisco_rows(conn, tenant, book)
+    pages = max(1, -(-len(rows) // page_size))
+    page = min(max(1, page), pages)
+    root = ET.Element("CiscoIPPhoneDirectory")
+    ET.SubElement(root, "Title").text = book["name"] + (f" ({page}/{pages})" if pages > 1 else "")
+    ET.SubElement(root, "Prompt").text = "Choose someone to call" if rows else "Nobody here yet"
+    for name, number in rows[(page - 1) * page_size:page * page_size]:
+        entry = ET.SubElement(root, "DirectoryEntry")
+        ET.SubElement(entry, "Name").text = name
+        ET.SubElement(entry, "Telephone").text = number
+    keys = [("Dial", "SoftKey:Dial")]
+    if page < pages:
+        keys.append(("Next", f"{url}?page={page + 1}"))
+    if page > 1:
+        keys.append(("Previous", f"{url}?page={page - 1}"))
+    keys.append(("Exit", "SoftKey:Exit"))
+    for position, (name, target) in enumerate(keys, start=1):
+        key = ET.SubElement(root, "SoftKeyItem")
+        ET.SubElement(key, "Name").text = name
+        ET.SubElement(key, "URL").text = target
+        ET.SubElement(key, "Position").text = str(position)
+    return _cisco_doc(root)
 
 
 def caller_names(conn, tenant: int) -> Dict[str, str]:
