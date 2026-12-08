@@ -446,6 +446,23 @@ server, add to the end of `/etc/asterisk/pjsip_notify.conf`:
 
 then `asterisk -rx "module reload res_pjsip_notify.so"`.
 
+Sending to an address (`uri`) needs a default outbound endpoint, or Asterisk
+only logs `No default outbound endpoint set` (and the CLI still says
+"Sending NOTIFY"). In `/etc/asterisk/pjsip.conf`, inside `[global]`:
+`default_outbound_endpoint=gw-notify`, and at the end:
+
+    ; sends "Send to phone now" NOTIFYs to a desk phone's address; never matches anything coming in
+    [gw-notify]
+    type=endpoint
+    context=gw-notify-nowhere
+    identify_by=ip
+    allow=!all,ulaw
+
+`identify_by=ip` with no `identify` for it: nothing coming in is ever
+matched to it, so there's still no anonymous endpoint. Then
+`asterisk -rx "module reload res_pjsip.so"`. Proven on the T46G
+(8 December 2026): the key showed in a few seconds.
+
 **Busy lamps (BLF) and presence:** the portal dialplan has a hint per
 enabled extension (`exten => 201,hint,PJSIP/201` in `[portal-hints]`),
 and each extension's `subscribe_context` points there, so a phone or app
