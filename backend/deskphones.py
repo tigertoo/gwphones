@@ -290,6 +290,17 @@ def key_label(ext: str, name: str, site: str = "") -> str:
     return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", text)).strip()
 
 
+# Small screens with room for a few letters a key: their labels are the number and the first word of the name
+# only ("201 Mary", not "201 Mary Smith - Dublin"). The T41P checked; the T3x guessed alike.
+SHORT_LABEL_MODELS = {"T41P", "T31P", "T31G", "T33G", "T34W"}
+
+
+def short_label(ext: str, name: str) -> str:
+    """201 Mary: the number and the first word of the name, for a small screen."""
+    first = (re.sub(r"[\x00-\x1f\x7f]", " ", name or "").split() or [""])[0]
+    return f"{ext} {first}".strip()
+
+
 KEY_KINDS = ("blf", "group")  # a busy lamp for an extension; a ring group's (its calls ringing / answered)
 
 
@@ -332,6 +343,7 @@ def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
     it, or answers it while it rings. Nothing chosen, nothing shown: every
     other key is cleared, so a removed one goes."""
     chosen = _key_map(conn, own, tenant, line_keys_for(model))
+    short = (model or "").upper() in SHORT_LABEL_MODELS
     lines = ["features.pickup.blf_visual_enable = 1",
              # long key labels: the label takes the screen's width rather than being cut at a few letters
              "features.config_dsskey_length = 1",
@@ -345,7 +357,7 @@ def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
         lines += [f"linekey.{n}.type = 16",  # BLF
                   f"linekey.{n}.line = 1",
                   f"linekey.{n}.value = {k['target']}",
-                  f"linekey.{n}.label = {k['label']}",
+                  f"linekey.{n}.label = {short_label(k['target'], k['name']) if short else k['label']}",
                   # the code only: the phone adds the extension itself (**2000 for 2000)
                   f"linekey.{n}.pickup_value = {PICKUP_PREFIX}"]
     return lines + [""]

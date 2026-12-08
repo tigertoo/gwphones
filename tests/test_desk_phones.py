@@ -290,3 +290,16 @@ def test_ring_group_keys(phones):
     cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
     assert "linekey.2.type = 0" in cfg and "linekey.3.value = 202" in cfg
     assert put(op, "201", [(2, "650", "group"), (3, "202", "blf")]).status_code == 200  # kept where it was
+
+
+def test_short_labels_on_small_screens(phones):
+    main, pbx, op, acme_op, acme, code, pw = phones
+    import deskphones
+    assert deskphones.short_label("201", "Mary Smith") == "201 Mary" and deskphones.short_label("650", "") == "650"
+    db = pbx.get_db()
+    db.execute("UPDATE extensions SET name = 'Mary Smith' WHERE tenant_id = 1 AND ext = '202'")
+    db.commit()
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": 2, "target": "202"}]}).status_code == 200
+    assert "linekey.2.label = 202 Mary Smith\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text  # T46G: in full
+    assert op.put(f"/api/pbx/desk-phones/{MAC}", json={"ext": "201", "model": "T41P"}).status_code == 200
+    assert "linekey.2.label = 202 Mary\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text  # T41P: number, first name
