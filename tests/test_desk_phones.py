@@ -52,6 +52,7 @@ def test_challenge_then_config(phones):
     assert "linekey.2.value = 202" in cfg and "linekey.3.type = 0" in cfg and "linekey.4.value = 203" in cfg
     # the code only: the phone adds the extension (it sent **20002000 with **2000 here)
     assert "linekey.2.pickup_value = **\n" in cfg and "features.pickup.direct_pickup_code = **" in cfg
+    assert "features.config_dsskey_length = 1" in cfg  # long key labels
     assert "static.security.trust_certificates = 1" in cfg
     # every other account off, with no login or password (nothing set by hand stays signed in)
     assert "account.2.enable = 0" in cfg and "account.2.password = \n" in cfg and "account.16.enable = 0" in cfg

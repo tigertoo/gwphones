@@ -104,9 +104,9 @@ VOICEMAIL_NUMBER = "*97"
 MAX_ACCOUNTS = 16  # the most SIP accounts any model here has; 2 up are cleared on every Yealink
 MAX_LINE_KEYS = 29  # the most any model here has (T48U, T57W); cleared up to this on every Yealink
 # Each model's line keys, its own line (key 1) included, pages of keys counted: what the editor offers to fill.
-# Not yet checked on the phones (the T41P is to be); a key beyond a phone's own is ignored by it, so a wrong
+# The T41P (16) checked on the phone; the others not yet. A key beyond a phone's own is ignored by it, so a wrong
 # figure only shows too many or too few slots.
-YEALINK_LINE_KEYS = {"T41P": 15, "T46G": 27, "T31P": 2, "T31G": 2, "T33G": 4, "T34W": 4, "T43U": 21, "T44U": 21,
+YEALINK_LINE_KEYS = {"T41P": 16, "T46G": 27, "T31P": 2, "T31G": 2, "T33G": 4, "T34W": 4, "T43U": 21, "T44U": 21,
                      "T46U": 27, "T48U": 29, "T53": 21, "T53W": 21, "T54W": 27, "T57W": 29, "T58W": 27}
 PHONEBOOK_SECONDS = 3600  # how often a phone refreshes its company directory
 PICKUP_PREFIX = "**"  # ** + extension answers that extension's ringing call (pbx.py, feature codes)
@@ -333,6 +333,8 @@ def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
     other key is cleared, so a removed one goes."""
     chosen = _key_map(conn, own, tenant, line_keys_for(model))
     lines = ["features.pickup.blf_visual_enable = 1",
+             # long key labels: the label takes the screen's width rather than being cut at a few letters
+             "features.config_dsskey_length = 1",
              # its Pick Up for a ringing busy lamp: ** and the extension (pbx.py's **<ext>)
              f"features.pickup.direct_pickup_code = {PICKUP_PREFIX}", ""]
     for n in range(2, MAX_LINE_KEYS + 1):
