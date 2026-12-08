@@ -52,10 +52,15 @@ export function DeskKeys({ ext, ownName, noPhone }) {
   };
   const set = (pos, v) => setChosen({ ...chosen, [pos]: v });
   const setDial = (pos, field, value) => setSpeed({ ...speed, [pos]: { ...(speed[pos] || {}), [field]: value } });
+  const keysNow = () => Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => (v === SPEED
+    ? { position: Number(pos), kind: "speed", target: (speed[pos]?.target || "").replace(/[\s()-]/g, ""), label: (speed[pos]?.label || "").trim() }
+    : { position: Number(pos), ...parse(v) }));
+  // what's on screen against what's saved: the phone is only ever sent what's saved
+  const sig = (keys) => JSON.stringify(keys.map((k) => [k.position, k.kind, k.target, k.kind === "speed" ? k.label || "" : ""])
+    .sort((x, y) => x[0] - y[0]));
+  const unsaved = sig(keysNow()) !== sig(view.keys.map((k) => ({ ...k, label: k.kind === "speed" ? k.name : "" })));
   const save = async () => {
-    const keys = Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => (v === SPEED
-      ? { position: Number(pos), kind: "speed", target: (speed[pos]?.target || "").replace(/[\s()-]/g, ""), label: speed[pos]?.label || "" }
-      : { position: Number(pos), ...parse(v) }));
+    const keys = keysNow();
     const r = await a.run(() => put(`/desk-keys/${ext}`, { keys }),
       "Saved. Press \"Send to phone now\" to see it straight away, or the phone picks it up at its next check (within the hour).");
     if (r) take(r);
@@ -116,9 +121,12 @@ export function DeskKeys({ ext, ownName, noPhone }) {
       )}
       {a.show}
       {s.show}
+      {unsaved && <p className="small muted">You have changes that aren't saved yet: save them first, as the phone is
+        only sent what's saved.</p>}
       <div className="buttons">
         <Button busy={a.busy} onClick={save}>Save keys</Button>
-        <Button busy={s.busy} kind="secondary" onClick={send}>Send to phone now</Button>
+        <Button busy={s.busy} kind="secondary" disabled={unsaved} onClick={send}
+          title={unsaved ? "Save your changes first" : undefined}>Send to phone now</Button>
       </div>
     </div>
   );

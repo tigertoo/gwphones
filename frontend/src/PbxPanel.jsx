@@ -1179,10 +1179,15 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
   const last = view.keys_available + 1;
   const extra = Object.entries(chosen).filter(([pos, v]) => Number(pos) > last && v);
   const setDial = (pos, field, value) => setSpeed({ ...speed, [pos]: { ...(speed[pos] || {}), [field]: value } });
+  const keysNow = () => Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => (v === SPEED
+    ? { position: Number(pos), kind: "speed", target: (speed[pos]?.target || "").replace(/[\s()-]/g, ""), label: (speed[pos]?.label || "").trim() }
+    : { position: Number(pos), ...parse(v) }));
+  // what's on screen against what's saved: the phone is only ever sent what's saved
+  const sig = (keys) => JSON.stringify(keys.map((k) => [k.position, k.kind, k.target, k.kind === "speed" ? k.label || "" : ""])
+    .sort((x, y) => x[0] - y[0]));
+  const unsaved = sig(keysNow()) !== sig(view.keys.map((k) => ({ ...k, label: k.kind === "speed" ? k.name : "" })));
   const save = async () => {
-    const keys = Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => (v === SPEED
-      ? { position: Number(pos), kind: "speed", target: (speed[pos]?.target || "").replace(/[\s()-]/g, ""), label: speed[pos]?.label || "" }
-      : { position: Number(pos), ...parse(v) }));
+    const keys = keysNow();
     const r = await send("PUT", `/desk-keys/${ext}`, { keys }, "Keys saved: Send to phone now, or the phone picks them up at its next check.");
     if (r && r.keys) take(r);
   };
@@ -1222,7 +1227,8 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
       })}
       {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, v]) => `key ${pos} (${describe(v, pos)})`).join(", ")}.</p>}
       <button className="ticket-action-btn" disabled={busy} onClick={save}>Save keys</button>{" "}
-      <button className="ticket-action-btn" disabled={busy}
+      {unsaved && <p className="pbx-hint">Changes not saved yet: save them first, as the phone is only sent what's saved.</p>}
+      <button className="ticket-action-btn" disabled={busy || unsaved} title={unsaved ? "Save your changes first" : undefined}
         onClick={() => send("POST", `/desk-keys/${ext}/send`, null, "Sent: the phone fetches its settings now (allow a minute; a Cisco may restart).")}>
         Send to phone now</button>
     </div>
