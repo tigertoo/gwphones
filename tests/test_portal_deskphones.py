@@ -159,3 +159,24 @@ def test_staff_choose_a_ring_group_key(world):
     assert {"number": number, "name": "Reception"} in v["groups"]
     r = ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": number, "kind": "group"}]})
     assert r.status_code == 200 and r.json()["keys"][0]["kind"] == "group"
+
+
+def test_staff_speed_dials_and_send_to_own_phone(world, monkeypatch):
+    import deskphones
+    ann, admin = world["client"]("ann"), world["client"]("admin")
+    assert admin.post("/api/desk-phones", json={"mac": MAC, "ext": "201", "model": "T46G"}).status_code == 200
+    r = ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "0871234567", "kind": "speed",
+                                                      "label": "Mum"}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["keys"][0]["name"] == "Mum" and r.json()["keys"][0]["kind"] == "speed"
+    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "x1", "kind": "speed"}]}).status_code == 400
+    sent = []
+    monkeypatch.setattr(deskphones, "_sent_at", {})
+    monkeypatch.setattr(deskphones, "desk_contact", lambda login: f"sip:{login}@203.0.113.5:5061")
+    monkeypatch.setattr(deskphones, "on_a_call", lambda login: False)
+    monkeypatch.setattr(deskphones, "asterisk_cli", lambda cmd, timeout=8: sent.append(cmd) or "Sending NOTIFY")
+    assert ann.post("/api/desk-keys/202/send").status_code == 404 and not sent  # not hers
+    r = ann.post("/api/desk-keys/201/send")
+    assert r.status_code == 200 and len(sent) == 1, r.text
+    assert "Sent" in r.json()["detail"]
+    assert ann.post("/api/desk-keys/201/send").status_code == 400  # a moment ago: said so, not "unavailable"

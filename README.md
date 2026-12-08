@@ -420,6 +420,32 @@ an Asterisk restart, so a lamp left on by one is put right at the group's
 next call. Check with `core show hints`, `devstate list` and
 `group show channels`. A deleted group's key goes blank in its place.
 
+**Speed dial keys:** a key can also dial any number (`desk_keys.kind =
+'speed'`, the number as typed on the keypad: digits, `*`, `#`, a leading
+`+`; 2 to 20), with a label of up to 20 characters (`desk_keys.label`;
+printable ASCII on one line, no `;` `=`, so it can't add a line to a
+phone's file). Yealink `linekey.N.type = 13`; Cisco `fnc=sd;ext=<number>@$PROXY`.
+
+**Send to phone now:** the keys editors (console, portal admins, staff for
+their own phone) have a button that asks the desk phone to fetch its
+settings straight away: `pjsip send notify <type> uri <contact>`, to the
+desk phone's own registered contact only (found by its User-Agent in
+`database show registrar/contact`; never the extension's apps), not while
+the extension is on a call, once per phone in 30 seconds. Yealinks get
+`check-sync;reboot=false` and `sip.notify_reboot_enable = 0`; Ciscos get
+`resync`, with `Resync_From_SIP` Yes and `Auth_Resync-Reboot_1_` No
+(Asterisk can't answer the phone's challenge, so it's unauthenticated: a
+resync only fetches the phone's own settings from this server). Once, on the
+server, add to the end of `/etc/asterisk/pjsip_notify.conf`:
+
+    [gw-yealink-sync]
+    Event=>check-sync;reboot=false
+
+    [gw-cisco-resync]
+    Event=>resync
+
+then `asterisk -rx "module reload res_pjsip_notify.so"`.
+
 **Busy lamps (BLF) and presence:** the portal dialplan has a hint per
 enabled extension (`exten => 201,hint,PJSIP/201` in `[portal-hints]`),
 and each extension's `subscribe_context` points there, so a phone or app

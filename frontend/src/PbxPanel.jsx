@@ -105,6 +105,7 @@ export default function PbxPanel({ apiBase, callNumber }) {
       [/reset-voicemail-pin$/, "Setting a new voicemail PIN…"],
       [/\/voicemail-pin$/, "Saving the PIN…"],
       [/^\/apply$/, "Applying to the phone system…"],
+      [/^\/desk-keys\/.*\/send$/, "Sending to the phone…"],
       [/^\/desk-keys/, "Saving the keys…"],
       [/^\/desk-phones/, method === "DELETE" ? "Removing the phone…" : "Saving the desk phone…"],
       [/^\/click-to-call$/, "Ringing your extension…"],
@@ -1154,8 +1155,14 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
 // own line, each other one a busy lamp for one extension, or nothing.
 function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
   const [view, setView] = useState(null);
-  const [chosen, setChosen] = useState({}); // position -> "blf:<ext>" | "group:<number>"
-  const take = (v) => { setView(v); setChosen(Object.fromEntries(v.keys.map((k) => [k.position, `${k.kind}:${k.target}`]))); };
+  const [chosen, setChosen] = useState({}); // position -> "blf:<ext>" | "group:<number>" | "speed:"
+  const [speed, setSpeed] = useState({}); // position -> { target, label }, for speed dials
+  const SPEED = "speed:";
+  const take = (v) => {
+    setView(v);
+    setChosen(Object.fromEntries(v.keys.map((k) => [k.position, k.kind === "speed" ? SPEED : `${k.kind}:${k.target}`])));
+    setSpeed(Object.fromEntries(v.keys.filter((k) => k.kind === "speed").map((k) => [k.position, { target: k.target, label: k.name }])));
+  };
   useEffect(() => {
     fetch(`${apiBase}/api/pbx/desk-keys/${ext}`, { headers: tenantHeaders() }).then((r) => (r.ok ? r.json() : null)).then((v) => v && take(v));
   }, [apiBase, ext]);
@@ -1165,20 +1172,24 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
   const groups = view.groups || [];
   const byGroup = Object.fromEntries(groups.map((g) => [g.number, g]));
   const name = (o) => `${o.ext} ${o.name}${o.site ? ` - ${o.site}` : ""}`;
-  const describe = (v) => { const { kind, target } = parse(v);
+  const describe = (v, pos) => { const { kind, target } = parse(v);
+    if (kind === "speed") return `speed dial ${speed[pos]?.label || speed[pos]?.target || ""}`;
     return kind === "group" ? `ring group ${target}${byGroup[target] ? ` ${byGroup[target].name}` : ""}` : (byExt[target] ? name(byExt[target]) : target); };
-  const known = (v) => { const { kind, target } = parse(v); return kind === "group" ? byGroup[target] : byExt[target]; };
+  const known = (v) => { const { kind, target } = parse(v); return kind === "speed" || (kind === "group" ? byGroup[target] : byExt[target]); };
   const last = view.keys_available + 1;
   const extra = Object.entries(chosen).filter(([pos, v]) => Number(pos) > last && v);
+  const setDial = (pos, field, value) => setSpeed({ ...speed, [pos]: { ...(speed[pos] || {}), [field]: value } });
   const save = async () => {
-    const keys = Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => ({ position: Number(pos), ...parse(v) }));
-    const r = await send("PUT", `/desk-keys/${ext}`, { keys }, "Keys saved: the phone picks them up at its next check, or when restarted.");
+    const keys = Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => (v === SPEED
+      ? { position: Number(pos), kind: "speed", target: (speed[pos]?.target || "").replace(/[\s()-]/g, ""), label: speed[pos]?.label || "" }
+      : { position: Number(pos), ...parse(v) }));
+    const r = await send("PUT", `/desk-keys/${ext}`, { keys }, "Keys saved: Send to phone now, or the phone picks them up at its next check.");
     if (r && r.keys) take(r);
   };
   return (
     <div>
       <div className="ticket-action-label">Keys on extension {ext}'s {view.model || "phone"} ({view.keys_available} besides its own line).
-        A ring group key flashes while one of the group's calls rings: press to answer it, or to call the group.</div>
+        A ring group key flashes while one of the group's calls rings: press to answer it, or to call the group. A speed dial calls any number.</div>
       {Array.from({ length: view.keys_available }, (_, i) => i + 2).map((pos) => {
         const v = chosen[pos] || "";
         return (
@@ -1187,7 +1198,8 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
             <select className="idea-select pbx-select" value={v} disabled={busy}
               onChange={(e) => setChosen({ ...chosen, [pos]: e.target.value })}>
               <option value="">Not used</option>
-              {v && !known(v) && <option value={v}>{describe(v)} (switched off or removed: blank for now)</option>}
+              {v && !known(v) && <option value={v}>{describe(v, pos)} (switched off or removed: blank for now)</option>}
+              <option value={SPEED}>Speed dial…</option>
               <optgroup label="Extension">
                 {view.options.map((o) => <option key={o.ext} value={`blf:${o.ext}`}>{name(o)}</option>)}
               </optgroup>
@@ -1197,11 +1209,22 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
                 </optgroup>
               )}
             </select>
+            {v === SPEED && (
+              <>
+                {" "}<input className="idea-input" placeholder="Number" maxLength={24} size={14} disabled={busy}
+                  value={speed[pos]?.target || ""} onChange={(e) => setDial(pos, "target", e.target.value)} />
+                {" "}<input className="idea-input" placeholder="Label" maxLength={20} size={16} disabled={busy}
+                  value={speed[pos]?.label || ""} onChange={(e) => setDial(pos, "label", e.target.value)} />
+              </>
+            )}
           </div>
         );
       })}
-      {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, v]) => `key ${pos} (${describe(v)})`).join(", ")}.</p>}
-      <button className="ticket-action-btn" disabled={busy} onClick={save}>Save keys</button>
+      {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, v]) => `key ${pos} (${describe(v, pos)})`).join(", ")}.</p>}
+      <button className="ticket-action-btn" disabled={busy} onClick={save}>Save keys</button>{" "}
+      <button className="ticket-action-btn" disabled={busy}
+        onClick={() => send("POST", `/desk-keys/${ext}/send`, null, "Sent: the phone fetches its settings now (allow a minute; a Cisco may restart).")}>
+        Send to phone now</button>
     </div>
   );
 }

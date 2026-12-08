@@ -284,7 +284,9 @@ input[type="checkbox"] { width: 22px; min-height: 22px; height: 22px; margin: 0;
   background: var(--info-bg);
   font-weight: 700;
 }
-.key-row select { flex: 1; min-width: 0; }
+.key-row select { flex: 1 1 200px; min-width: 0; }
+.key-row { flex-wrap: wrap; }
+.key-row input { flex: 1 1 120px; min-width: 0; }
 
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .file-btn { cursor: pointer; }

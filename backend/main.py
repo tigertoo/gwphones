@@ -129,6 +129,7 @@ PORTAL_ROUTES = {
     ("GET", "/api/pbx/desk-phones/{mac}/config.cfg"),
     ("GET", "/api/pbx/desk-keys/{ext}"),
     ("PUT", "/api/pbx/desk-keys/{ext}"),
+    ("POST", "/api/pbx/desk-keys/{ext}/send"),
     # Billing (tenant_billing.py): the tenant's own statements, month and calls, prices only.
     ("GET", "/api/pbx/billing/statements"),
     ("GET", "/api/pbx/billing/statements/{sid}/pdf"),

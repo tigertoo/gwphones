@@ -303,3 +303,82 @@ def test_short_labels_on_small_screens(phones):
     assert "linekey.2.label = 202 Mary Smith\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text  # T46G: in full
     assert op.put(f"/api/pbx/desk-phones/{MAC}", json={"ext": "201", "model": "T41P"}).status_code == 200
     assert "linekey.2.label = 202 Mary\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text  # T41P: number, first name
+
+
+def test_speed_dial_keys(phones):
+    main, pbx, op, acme_op, acme, code, pw = phones
+    keys = [{"position": 2, "target": "0871234567", "kind": "speed", "label": "Head office"},
+            # a label can't add a line to the phone's file, nor a ; or = to a Cisco's key
+            {"position": 3, "target": "+353 1 234 5678".replace(" ", ""), "kind": "speed",
+             "label": "Evil\nstatic.security.user_password = admin:x"},
+            {"position": 4, "target": "*97", "kind": "speed"}]
+    r = op.put("/api/pbx/desk-keys/201", json={"keys": keys})
+    assert r.status_code == 200, r.text
+    got = {k["position"]: k for k in r.json()["keys"]}
+    assert got[2]["name"] == "Head office" and got[4]["label"] == "*97"  # no label: the number
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "linekey.2.type = 13\n" in cfg and "linekey.2.value = 0871234567\n" in cfg
+    assert "linekey.2.label = Head office\n" in cfg and "linekey.3.value = +35312345678\n" in cfg
+    assert cfg.count("static.security.user_password = admin:") == 1
+    assert re.search(r"^linekey\.3\.label = Evil static\.security$", cfg, re.M)  # one line, 20 at most
+    for bad in ("12a", "1", "0871234567;x", "1" * 21, "087 123", "+"):
+        r = op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": 2, "target": bad, "kind": "speed"}]})
+        assert r.status_code == 400, bad
+    # short-label models keep the label as given
+    assert op.put(f"/api/pbx/desk-phones/{MAC}", json={"ext": "201", "model": "T41P"}).status_code == 200
+    assert "linekey.2.label = Head office\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text
+
+
+def registrar(login, ua="Yealink SIP-T46G 28.83.0.120", uri=None):
+    uri = uri or f"sip:{login}@203.0.113.5:40512;transport=tls;x-ast-orig-host=192.168.178.30:5061"
+    return f'/registrar/contact/{login};@abc123: {{"uri":"{uri}","user_agent":"{ua}","expiration_time":"0"}}\n'
+
+
+def test_send_to_phone_now(phones, monkeypatch):
+    main, pbx, op, acme_op, acme, code, pw = phones
+    import deskphones
+    state = {"reg": "", "channels": "", "notify": "Sending NOTIFY of type 'gw-yealink-sync' to 'x'"}
+    sent = []
+
+    def cli(cmd, timeout=8):
+        if cmd.startswith("database show registrar"):
+            return state["reg"]
+        if cmd.startswith("core show channels"):
+            return state["channels"]
+        if cmd.startswith("pjsip send notify"):
+            sent.append(cmd)
+            return state["notify"]
+        return ""
+    monkeypatch.setattr(deskphones, "asterisk_cli", cli)
+    monkeypatch.setattr(deskphones, "_sent_at", {})
+    assert op.post("/api/pbx/desk-keys/203/send").status_code == 404  # no phone there
+    r = op.post("/api/pbx/desk-keys/201/send")
+    assert r.status_code == 400 and "isn't connected" in r.json()["detail"] and not sent
+    # the extension's app only: never sent to it
+    state["reg"] = registrar("201", ua="Groundwire/6.4", uri="sip:201@198.51.100.9:5060")
+    assert op.post("/api/pbx/desk-keys/201/send").status_code == 400 and not sent
+    # a contact that could break the command: never used
+    state["reg"] = registrar("201", uri="sip:201@1.2.3.4 core restart now")
+    assert op.post("/api/pbx/desk-keys/201/send").status_code == 400 and not sent
+    state["reg"] = registrar("201") + registrar("2019")  # and another extension's, never mixed up
+    state["channels"] = "PJSIP/201-0000002a!from-internal!...\n"
+    assert "on a call" in op.post("/api/pbx/desk-keys/201/send").json()["detail"] and not sent
+    state["channels"] = "PJSIP/2019-0000002b!from-internal!...\n"
+    r = op.post("/api/pbx/desk-keys/201/send")
+    assert r.status_code == 200, r.text
+    assert sent == ["pjsip send notify gw-yealink-sync uri "
+                    "sip:201@203.0.113.5:40512;transport=tls;x-ast-orig-host=192.168.178.30:5061"]
+    assert op.post("/api/pbx/desk-keys/201/send").status_code == 400 and len(sent) == 1  # once in a while
+    # another tenant's: its own phone only, under its own login
+    login = pbx.tenant_names(pbx.get_db(), acme).login("202")
+    state["reg"], state["channels"] = registrar(login), ""
+    assert acme_op.post("/api/pbx/desk-keys/202/send").status_code == 200 and login in sent[-1]
+    # the server not set up for it yet
+    monkeypatch.setattr(deskphones, "_sent_at", {})
+    state["reg"], state["notify"] = registrar("201"), "Unable to find notify type 'gw-yealink-sync'"
+    assert "isn't set up" in op.post("/api/pbx/desk-keys/201/send").json()["detail"]
+
+
+def test_phone_settings_for_sending(phones):
+    main, pbx, op, acme_op, acme, code, pw = phones
+    assert "sip.notify_reboot_enable = 0\n" in fetch(main, MAC, basic(MAC, pw[MAC])).text

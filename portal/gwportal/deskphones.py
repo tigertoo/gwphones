@@ -139,7 +139,8 @@ app.include_router(router)
 class DeskKey(BaseModel):
     position: int
     target: str
-    kind: str = "blf"  # an extension's busy lamp, or "group": a ring group's (gwphones checks it's the tenant's)
+    kind: str = "blf"  # an extension's busy lamp, "group": a ring group's, or "speed": a speed dial (gwphones checks it's the tenant's)
+    label: str = ""  # a speed dial's (gwphones makes it safe)
 
 
 class DeskKeys(BaseModel):
@@ -174,3 +175,13 @@ def api_set_desk_keys(ext: str, req: DeskKeys, request: Request, me: Signed = De
     r = gw.call(me.user, "PUT", f"/desk-keys/{ext}", json={"keys": [k.model_dump() for k in req.keys]})
     _audit(me, request, "desk phone keys changed", f"{ext}: {len(req.keys)} keys")
     return {"ok": True, **_keys_view(r.data if isinstance(r, gw.Pending) else r)}
+
+
+@app.post("/api/desk-keys/{ext}/send")
+def api_send_to_phone(ext: str, request: Request, me: Signed = Depends(signed_in())):
+    """The phone fetches its settings now, not at its hourly check: staff their own, admins anyone's."""
+    ext = _ext(ext)
+    _may(me, request, ext)
+    r = gw.call(me.user, "POST", f"/desk-keys/{ext}/send")
+    _audit(me, request, "desk phone: settings sent", ext)
+    return r.data if isinstance(r, gw.Pending) else r

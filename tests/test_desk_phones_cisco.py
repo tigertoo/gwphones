@@ -213,3 +213,21 @@ def test_ring_group_key_on_a_cisco(cisco):
     p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
     assert p["Extended_Function_2_"] == "fnc=blf+sd+cp;sub=650@$PROXY;usr=650@$PROXY;nme=650 Sales team"
     assert p["Short_Name_2_"] == "650 Sales team"
+
+
+def test_speed_dial_and_sending_on_a_cisco(cisco, monkeypatch):
+    main, pbx, op, acme_op, acme, pw, calls, deskphones = cisco
+    keys = [{"position": 2, "target": "0871234567", "kind": "speed", "label": "Head; office=1"}]
+    assert op.put("/api/pbx/desk-keys/201", json={"keys": keys}).status_code == 200
+    p = profile(fetch(main, f"/prov/cisco/{CISCO}.xml", basic(CISCO, pw[CISCO])).text)
+    assert p["Extended_Function_2_"] == "fnc=sd;ext=0871234567@$PROXY;nme=Head office 1"
+    assert p["Short_Name_2_"] == "Head office 1"
+    assert p["Resync_From_SIP"] == "Yes" and p["Auth_Resync-Reboot_1_"] == "No"
+    sent = []
+    reg = ('/registrar/contact/201;@ff01: {"uri":"sip:201@203.0.113.5:40999;transport=tls",'
+           '"user_agent":"Cisco-CP-6861-3PCC/12.0.7_MPP","expiration_time":"0"}\n')
+    monkeypatch.setattr(deskphones, "asterisk_cli", lambda cmd, timeout=8: (
+        reg if cmd.startswith("database") else "" if cmd.startswith("core") else sent.append(cmd) or "Sending NOTIFY"))
+    monkeypatch.setattr(deskphones, "_sent_at", {})
+    assert op.post("/api/pbx/desk-keys/201/send").status_code == 200
+    assert sent == ["pjsip send notify gw-cisco-resync uri sip:201@203.0.113.5:40999;transport=tls"]

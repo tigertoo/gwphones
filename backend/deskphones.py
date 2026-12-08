@@ -85,7 +85,8 @@ from pydantic import BaseModel
 
 import rps
 from pbx import (_group_numbers, PBX_DB_PATH, PROVISION_BASE_URL, PUBLIC_HOST, PUBLIC_PORT, _client_ip, _lock, _now,
-                 changes_log, current_tenant, get_db, sip_host_for, tenant_names)
+                 asterisk_cli, changes_log, current_tenant, device_label, get_db, parse_registrar, sip_host_for,
+                 tenant_names)
 
 router = APIRouter(prefix="/api/pbx")
 public_router = APIRouter(prefix="/prov/yealink")
@@ -208,6 +209,9 @@ def build_config(conn, phone, agent: Optional[str] = None, fetching: bool = Fals
              "## Changes made on the phone are overwritten on its next check.",
              "",
              "static.auto_provision.repeat.enable = 1",
+             # "Send to phone now" (a SIP NOTIFY check-sync, reboot=false): fetch this file, restarting only if
+             # the NOTIFY asks for it (it never does)
+             "sip.notify_reboot_enable = 0",
              f"static.auto_provision.repeat.minutes = {REPEAT_MINUTES}",
              # Its web "user" login (user/user from the factory): a long password nobody is shown, as for a
              # Cisco. Before the admin one: both are this one setting, so if a phone kept only the last line it
@@ -301,7 +305,17 @@ def short_label(ext: str, name: str) -> str:
     return f"{ext} {first}".strip()
 
 
-KEY_KINDS = ("blf", "group")  # a busy lamp for an extension; a ring group's (its calls ringing / answered)
+# a busy lamp for an extension; a ring group's (its calls ringing / answered); a speed dial to any number
+KEY_KINDS = ("blf", "group", "speed")
+SPEED_NUMBER_RE = re.compile(r"^\+?[0-9*#]{2,20}$")  # what a speed dial key may dial: as typed on the keypad
+SPEED_LABEL_MAX = 20
+
+
+def clean_label(text: str, most: int = SPEED_LABEL_MAX) -> str:
+    """A typed label made safe for a phone's settings file: printable ASCII on one line (no newline, so nothing
+    can be added to the file), no ; or = (Cisco's key settings), at most `most` characters."""
+    text = re.sub(r"[^\x20-\x7e]", " ", text or "")
+    return re.sub(r"\s+", " ", re.sub(r"[;=<>&\"]", " ", text)).strip()[:most].strip()
 
 
 def chosen_keys(conn, own: str, tenant: int) -> list:
@@ -313,12 +327,17 @@ def chosen_keys(conn, own: str, tenant: int) -> list:
     my_site = me["site_id"] if me else None
     sites = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sites WHERE tenant_id = ?", (tenant,))}
     out = []
-    for k in conn.execute("SELECT k.position, k.target, k.kind, e.name, e.enabled, e.site_id, g.name AS group_name "
+    for k in conn.execute("SELECT k.position, k.target, k.kind, k.label AS own_label, e.name, e.enabled, e.site_id, g.name AS group_name "
                           "FROM desk_keys k "
                           "LEFT JOIN extensions e ON k.kind = 'blf' AND e.tenant_id = k.tenant_id AND e.ext = k.target "
                           "LEFT JOIN ring_groups g ON k.kind = 'group' AND g.tenant_id = k.tenant_id "
                           "AND g.number = k.target "
                           "WHERE k.tenant_id = ? AND k.ext = ? ORDER BY k.position", (tenant, own)):
+        if k["kind"] == "speed":  # any number, labelled as chosen (the number if not)
+            own = clean_label(k["own_label"])
+            out.append({"position": k["position"], "kind": "speed", "target": k["target"], "name": own, "site": "",
+                        "label": own or k["target"], "active": True})
+            continue
         if k["kind"] == "group":
             name = k["group_name"] or ""
             out.append({"position": k["position"], "kind": "group", "target": k["target"], "name": name, "site": "",
@@ -353,6 +372,13 @@ def _line_keys(conn, own: str, tenant: int, model: str = "") -> list:
         k = chosen.get(n)
         if not k:
             lines += [f"linekey.{n}.type = 0", f"linekey.{n}.value = ", f"linekey.{n}.label = "]
+            continue
+        if k["kind"] == "speed":
+            lines += [f"linekey.{n}.type = 13",  # speed dial
+                      f"linekey.{n}.line = 1",
+                      f"linekey.{n}.value = {k['target']}",
+                      f"linekey.{n}.label = {k['label']}",
+                      f"linekey.{n}.pickup_value = "]
             continue
         lines += [f"linekey.{n}.type = 16",  # BLF
                   f"linekey.{n}.line = 1",
@@ -403,6 +429,10 @@ def build_cisco(conn, phone) -> str:
     put("Profile_Rule_Menu", "Yes")
     put("Resync_Periodic", REPEAT_MINUTES * 60)
     put("Resync_On_Reset", "Yes")
+    # "Send to phone now": a SIP NOTIFY resync from the server (over line 1's connection) fetches this profile.
+    # Unchallenged: Asterisk can't answer the phone's challenge for one it sends to a contact.
+    put("Resync_From_SIP", "Yes")
+    put("Auth_Resync-Reboot_1_", "No")
     # Ireland: GMT, summer time from the last Sunday of March 01:00 to the last Sunday of October 02:00
     put("Time_Zone", "GMT")
     put("Daylight_Saving_Time_Enable", "Yes")
@@ -459,6 +489,9 @@ def build_cisco(conn, phone) -> str:
         # usr=$USER (the phone's own login) a CP-6861 dialled itself and ignored every update (amber, flashing).
         # $PROXY is line 1's server and port, so it all goes where line 1 registers, over TLS.
         t = k["target"]
+        if k["kind"] == "speed":  # dials the number through line 1
+            put(f"Extended_Function_{n}_", f"fnc=sd;ext={t}@$PROXY;nme={label}")
+            continue
         put(f"Extended_Function_{n}_", f"fnc=blf+sd+cp;sub={t}@$PROXY;usr={t}@$PROXY;nme={label}")
     return _cisco_xml(root)
 
@@ -906,6 +939,7 @@ class DeskKey(BaseModel):
     position: int
     target: str
     kind: str = "blf"  # KEY_KINDS
+    label: str = ""  # a speed dial's; the others show their extension's or group's name
 
 
 class DeskKeysRequest(BaseModel):
@@ -961,6 +995,11 @@ def api_set_desk_keys(ext: str, req: DeskKeysRequest):
         current = {(k["position"], k["kind"]): k["target"] for k in chosen_keys(conn, ext, tenant)}
         for k in req.keys:
             target = k.target.strip()
+            if k.kind == "speed":
+                if not SPEED_NUMBER_RE.match(target):
+                    raise HTTPException(400, f"Key {k.position}: a speed dial number is digits (with * # or a "
+                                             f"leading +), 2 to 20 of them.")
+                continue
             if k.kind == "blf" and target == ext:
                 raise HTTPException(400, "Key 1 is already your own line.")
             # one that's gone may stay where it was (blank until it's back), but can't be newly chosen
@@ -968,11 +1007,77 @@ def api_set_desk_keys(ext: str, req: DeskKeysRequest):
                 raise HTTPException(400, f"There's no {'ring group' if k.kind == 'group' else 'extension'} "
                                          f"{target[:10]}.")
         conn.execute("DELETE FROM desk_keys WHERE tenant_id = ? AND ext = ?", (tenant, ext))
-        conn.executemany("INSERT INTO desk_keys (tenant_id, ext, position, target, kind) VALUES (?, ?, ?, ?, ?)",
-                         [(tenant, ext, k.position, k.target.strip(), k.kind) for k in req.keys])
+        conn.executemany("INSERT INTO desk_keys (tenant_id, ext, position, target, kind, label) "
+                         "VALUES (?, ?, ?, ?, ?, ?)",
+                         [(tenant, ext, k.position, k.target.strip(), k.kind,
+                           clean_label(k.label) if k.kind == "speed" else "") for k in req.keys])
         conn.commit()
         changes_log.info(f"Desk phone keys for {ext} (tenant {tenant}): {len(req.keys)} chosen")
         return {"ok": True, **_desk_keys_view(conn, ext, tenant)}
+
+
+# -- "Send to phone now": a SIP NOTIFY to the desk phone, which then fetches its settings ---------------------
+# The NOTIFY types, in /etc/asterisk/pjsip_notify.conf (README, "Send to phone now"): a Yealink's check-sync
+# with reboot=false, a Cisco's resync. Sent to the desk phone's own contact only, never the extension's apps.
+NOTIFY_TYPES = {"yealink": "gw-yealink-sync", "cisco": "gw-cisco-resync"}
+SEND_EVERY = 30  # seconds: once per phone in that time
+_sent_at: dict = {}
+# a contact URI as Asterisk keeps it, which the phone gave when it registered: checked before it goes into a
+# CLI command (nothing that could end it or start another)
+CONTACT_URI_RE = re.compile(r"^sips?:[A-Za-z0-9._~%+\-]+@[A-Za-z0-9.\-\[\]:]+(;[A-Za-z0-9._~%\-]+(=[A-Za-z0-9._~%:\-]+)?)*$")
+
+
+def desk_contact(login: str) -> Optional[str]:
+    """The URI of the desk phone registered on this login (endpoint/AOR), not its apps'; None if it isn't."""
+    now = time.time()
+    for key, info in parse_registrar(asterisk_cli("database show registrar/contact") or "").items():
+        if key.partition(";@")[0] != login or device_label(info.get("user_agent", ""))[1] != "desk":
+            continue
+        try:
+            if float(info.get("expiration_time") or 0) and float(info["expiration_time"]) < now:
+                continue
+        except (TypeError, ValueError):
+            pass
+        uri = str(info.get("uri") or "")
+        if CONTACT_URI_RE.match(uri):
+            return uri
+    return None
+
+
+def on_a_call(login: str) -> bool:
+    out = asterisk_cli("core show channels concise") or ""
+    return any(line.startswith(f"PJSIP/{login}-") for line in out.splitlines())
+
+
+@router.post("/desk-keys/{ext}/send")
+def api_send_to_phone(ext: str):
+    """Asks the extension's desk phone to fetch its settings now (keys and all), rather than at its hourly check.
+    Not while it's on a call: a phone may restart to apply some changes."""
+    tenant = current_tenant()
+    with get_db() as conn:
+        phone = conn.execute("SELECT mac, model FROM desk_phones WHERE ext = ? AND tenant_id = ?",
+                             (ext, tenant)).fetchone()
+        if not phone:
+            raise HTTPException(404, "There's no desk phone on this extension.")
+        login = tenant_names(conn, tenant).login(ext)
+    last = _sent_at.get(phone["mac"], 0)
+    if time.time() - last < SEND_EVERY:
+        raise HTTPException(400, "Sent a moment ago: give the phone a minute.")
+    if on_a_call(login):
+        raise HTTPException(400, "The phone is on a call: try again when it's finished.")
+    uri = desk_contact(login)
+    if not uri:
+        raise HTTPException(400, "The phone isn't connected right now: it picks the changes up when it's back.")
+    kind = "cisco" if (phone["model"] or "").upper() in CISCO_LINE_KEYS else "yealink"
+    out = asterisk_cli(f"pjsip send notify {NOTIFY_TYPES[kind]} uri {uri}")
+    if out is None:
+        raise HTTPException(503, "The phone system isn't answering.")
+    if "Unable to find notify type" in out or "No such command" in out:
+        changes_log.info(f"Send to phone: notify type {NOTIFY_TYPES[kind]} not set up ({out.strip()[:120]})")
+        raise HTTPException(400, "Sending to phones isn't set up on the server yet.")
+    _sent_at[phone["mac"]] = time.time()
+    changes_log.info(f"Sent settings to {phone['mac']} ({ext}, tenant {tenant}): {out.strip()[:120]}")
+    return {"ok": True, "detail": "Sent: the phone fetches its settings now (allow a minute; a Cisco may restart)."}
 
 
 def _directory_phone(request: Request, what: str):

@@ -687,6 +687,8 @@ def get_db() -> sqlite3.Connection:
                    "extensions ADD COLUMN site_id INTEGER",
                    # a desk phone key: a busy lamp for an extension (blf) or for a ring group (group)
                    "desk_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'blf'",
+                   # a speed dial key's own label (what it shows); the others' labels are their names
+                   "desk_keys ADD COLUMN label TEXT NOT NULL DEFAULT ''",
                    # Yealink RPS (rps.py): the phone's entry there, and how its last sync went
                    "desk_phones ADD COLUMN rps_id TEXT",
                    "desk_phones ADD COLUMN rps_status TEXT NOT NULL DEFAULT ''",
