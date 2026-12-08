@@ -142,28 +142,20 @@ def test_desk_keys_staff_own_only_admins_any(world):
     assert admin.get("/api/desk-keys/203").status_code == 404
 
 
-def test_shared_lines_admins_only(world):
-    """Admins make a shared line and put it on a phone; staff can't add, move or remove it (their saves keep
-    it), and nobody's portal login can be a shared line."""
-    ann, admin = world["client"]("ann"), world["client"]("admin")
-    r = admin.post("/api/extensions", json={"name": "Sales", "shared": True})
-    assert r.status_code == 200
-    sales = r.json()["ext"]
-    assert admin.post("/api/desk-phones", json={"mac": MAC, "ext": "201", "model": "T46G"}).status_code == 200
-    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": sales, "kind": "line"}]}).status_code == 400
-    assert admin.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": sales, "kind": "line"}]}).status_code == 200
-    # staff's save: busy lamps around it; the line stays, and can't be covered
-    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": "202"}]}).status_code == 400
-    assert ann.put("/api/desk-keys/201", json={"keys": [{"position": 3, "target": "202"}]}).status_code == 200
-    keys = {k["position"]: (k["kind"], k["target"]) for k in ann.get("/api/desk-keys/201").json()["keys"]}
-    assert keys == {2: ("line", sales), 3: ("blf", "202")}
-    # nobody signs in as a shared line
-    r = admin.post("/api/users", json={"email": "sales@acme.example", "name": "Sales", "role": "user", "ext": sales})
-    assert r.status_code == 400 and "shared line" in r.json()["detail"]
-
-
 def test_desk_keys_extension_is_digits_only(world):
     admin = world["client"]("admin")
     for bad in ("..", "201x", "%2e%2e", "201%2F..%2Fdesk-phones"):
         assert admin.get(f"/api/desk-keys/{bad}").status_code == 404, bad
         assert admin.put(f"/api/desk-keys/{bad}", json={"keys": []}).status_code in (404, 405), bad
+
+
+def test_staff_choose_a_ring_group_key(world):
+    ann, admin = world["client"]("ann"), world["client"]("admin")
+    r = admin.post("/api/groups", json={"name": "Reception", "members": ["202"]})
+    assert r.status_code == 200, r.text
+    number = next(g["number"] for g in admin.get("/api/routing").json()["ring_groups"] if g["name"] == "Reception")
+    assert admin.post("/api/desk-phones", json={"mac": MAC, "ext": "201", "model": "T46G"}).status_code == 200
+    v = ann.get("/api/desk-keys/201").json()
+    assert {"number": number, "name": "Reception"} in v["groups"]
+    r = ann.put("/api/desk-keys/201", json={"keys": [{"position": 2, "target": number, "kind": "group"}]})
+    assert r.status_code == 200 and r.json()["keys"][0]["kind"] == "group"

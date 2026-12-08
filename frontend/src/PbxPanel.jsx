@@ -747,10 +747,9 @@ function ExtensionsSection({ config, status, send, busy, apiBase, reload }) {
   const add = async (e) => {
     e.preventDefault();
     const data = await send("POST", "/extensions", { ext: draft.ext.trim() || null, name: draft.name,
-      site_id: draft.site_id ? Number(draft.site_id) : null, shared: !!draft.shared },
-      draft.shared ? "Shared line created: put it on desk phones under Desk phones → Keys." : "Extension created.");
+      site_id: draft.site_id ? Number(draft.site_id) : null }, "Extension created.");
     if (data) {
-      setDraft({ ext: "", name: "", site_id: "", shared: false });
+      setDraft({ ext: "", name: "", site_id: "" });
       showCreds(data.ext);
     }
   };
@@ -820,9 +819,6 @@ function ExtensionsSection({ config, status, send, busy, apiBase, reload }) {
             {sites.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
           </select>
         )}
-        <label className="pbx-hint" title="A department's number (Sales, Reception) on several desk phones as a line: nobody's portal login; do not disturb and forwarding set here or by its admins only.">
-          <input type="checkbox" checked={!!draft.shared} onChange={(e) => setDraft({ ...draft, shared: e.target.checked })} /> Shared line
-        </label>
         <button className="ticket-action-btn ticket-action-btn-primary" disabled={busy || !draft.name.trim()}>
           Add extension
         </button>
@@ -838,7 +834,7 @@ function ExtensionsSection({ config, status, send, busy, apiBase, reload }) {
             const s = status?.extensions?.[e.ext];
             const rows = [
               <tr key={e.ext} className={e.enabled ? "" : "pbx-row-disabled"}>
-                <td>{e.ext}{e.shared && <div className="pbx-hint">Shared line</div>}</td>
+                <td>{e.ext}</td>
                 <td>
                   {editing?.ext === e.ext ? (
                     <span className="pbx-inline-edit">
@@ -1158,19 +1154,22 @@ function DeskPhonesSection({ config, send, busy, apiBase }) {
 // own line, each other one a busy lamp for one extension, or nothing.
 function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
   const [view, setView] = useState(null);
-  const [chosen, setChosen] = useState({}); // position -> "blf:<ext>" | "line:<ext>"
+  const [chosen, setChosen] = useState({}); // position -> "blf:<ext>" | "group:<number>"
   const take = (v) => { setView(v); setChosen(Object.fromEntries(v.keys.map((k) => [k.position, `${k.kind}:${k.target}`]))); };
   useEffect(() => {
     fetch(`${apiBase}/api/pbx/desk-keys/${ext}`, { headers: tenantHeaders() }).then((r) => (r.ok ? r.json() : null)).then((v) => v && take(v));
   }, [apiBase, ext]);
   if (!view) return <p className="pbx-hint">Loading…</p>;
+  const parse = (v) => { const i = (v || "").indexOf(":"); return { kind: v.slice(0, i), target: v.slice(i + 1) }; };
   const byExt = Object.fromEntries(view.options.map((o) => [o.ext, o]));
+  const groups = view.groups || [];
+  const byGroup = Object.fromEntries(groups.map((g) => [g.number, g]));
   const name = (o) => `${o.ext} ${o.name}${o.site ? ` - ${o.site}` : ""}`;
-  const parse = (v) => { const [kind, target] = (v || "").split(":"); return { kind, target }; };
+  const describe = (v) => { const { kind, target } = parse(v);
+    return kind === "group" ? `ring group ${target}${byGroup[target] ? ` ${byGroup[target].name}` : ""}` : (byExt[target] ? name(byExt[target]) : target); };
+  const known = (v) => { const { kind, target } = parse(v); return kind === "group" ? byGroup[target] : byExt[target]; };
   const last = view.keys_available + 1;
   const extra = Object.entries(chosen).filter(([pos, v]) => Number(pos) > last && v);
-  const lines = Object.entries(chosen).filter(([pos, v]) => Number(pos) <= last && parse(v).kind === "line").length;
-  const shared = view.options.filter((o) => o.shared);
   const save = async () => {
     const keys = Object.entries(chosen).filter(([, v]) => v).map(([pos, v]) => ({ position: Number(pos), ...parse(v) }));
     const r = await send("PUT", `/desk-keys/${ext}`, { keys }, "Keys saved: the phone picks them up at its next check, or when restarted.");
@@ -1178,33 +1177,30 @@ function ConsoleDeskKeys({ ext, apiBase, send, busy }) {
   };
   return (
     <div>
-      <div className="ticket-action-label">Keys on extension {ext}'s {view.model || "phone"} ({view.keys_available} besides its own line;
-        up to {view.lines_available} shared line{view.lines_available === 1 ? "" : "s"}):</div>
+      <div className="ticket-action-label">Keys on extension {ext}'s {view.model || "phone"} ({view.keys_available} besides its own line).
+        A ring group key flashes while one of the group's calls rings: press to answer it, or to call the group.</div>
       {Array.from({ length: view.keys_available }, (_, i) => i + 2).map((pos) => {
         const v = chosen[pos] || "";
-        const { kind, target } = parse(v);
         return (
           <div key={pos} style={{ margin: "4px 0" }}>
             <span className="pbx-hint">Key {pos}</span>{" "}
             <select className="idea-select pbx-select" value={v} disabled={busy}
               onChange={(e) => setChosen({ ...chosen, [pos]: e.target.value })}>
               <option value="">Not used</option>
-              {v && !byExt[target] && <option value={v}>{kind === "line" ? "Line: " : ""}{target} (switched off or removed: blank for now)</option>}
-              <optgroup label="Busy lamp">
+              {v && !known(v) && <option value={v}>{describe(v)} (switched off or removed: blank for now)</option>}
+              <optgroup label="Extension">
                 {view.options.map((o) => <option key={o.ext} value={`blf:${o.ext}`}>{name(o)}</option>)}
               </optgroup>
-              {shared.length > 0 && (
-                <optgroup label="Line (a shared line on this phone)">
-                  {shared.map((o) => <option key={o.ext} value={`line:${o.ext}`}>Line: {o.ext} {o.name}</option>)}
+              {groups.length > 0 && (
+                <optgroup label="Ring group">
+                  {groups.map((g) => <option key={g.number} value={`group:${g.number}`}>Ring group {g.number} {g.name}</option>)}
                 </optgroup>
               )}
             </select>
           </div>
         );
       })}
-      {lines > view.lines_available && <p className="pbx-warning">This phone takes {view.lines_available} shared lines besides its own: the others won't show.</p>}
-      {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, v]) =>
-        `key ${pos} (${parse(v).kind === "line" ? "line " : ""}${byExt[parse(v).target] ? name(byExt[parse(v).target]) : parse(v).target})`).join(", ")}.</p>}
+      {extra.length > 0 && <p className="pbx-hint">Kept for a phone with more keys: {extra.map(([pos, v]) => `key ${pos} (${describe(v)})`).join(", ")}.</p>}
       <button className="ticket-action-btn" disabled={busy} onClick={save}>Save keys</button>
     </div>
   );

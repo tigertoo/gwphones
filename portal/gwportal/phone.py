@@ -136,16 +136,15 @@ def api_extensions(request: Request, me: Signed = Depends(signed_in())):
 class NewExtension(BaseModel):
     name: str
     site_id: Optional[int] = None
-    shared: bool = False  # a shared line (Sales, Reception): on desk phones as a line, nobody's login
 
 
 @app.post("/api/extensions")
 def api_new_extension(req: NewExtension, request: Request, me: Signed = Depends(signed_in())):
     _admin(me)
     _saving(me.user)
-    r = gw.call(me.user, "POST", "/extensions", json={"name": req.name, "site_id": req.site_id, "shared": req.shared})
+    r = gw.call(me.user, "POST", "/extensions", json={"name": req.name, "site_id": req.site_id})
     ext = (r.data if isinstance(r, gw.Pending) else r).get("ext")
-    _audit(me, request, "shared line created" if req.shared else "extension created", f"{ext} {req.name}")
+    _audit(me, request, "extension created", f"{ext} {req.name}")
     return _done(r, {"ext": ext} if ext else None)
 
 
@@ -482,8 +481,6 @@ def _ext_identity(me: Signed, ext: Optional[str]):
     e = next((e for e in _extensions(me.user) if e["ext"] == ext), None)
     if not e:
         raise auth.Refused(f"There's no extension {ext}.", 400)
-    if e.get("shared"):
-        raise auth.Refused(f"{ext} is a shared line, not a person's extension: nobody signs in as it.", 400)
     return e["ext"], e["created_at"]
 
 

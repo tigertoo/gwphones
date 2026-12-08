@@ -588,12 +588,3 @@ def test_extension_from_the_office_phone(world, ms):
     # the Office phone without its extension is still the caller ID
     assert ext_of(world, "203")["outbound_cid"] == "+35315557777"
     assert admin.put("/api/microsoft", json={"group": "Phone users", "attribute": 1, "ext_source": "nope"}).status_code == 400
-
-
-def test_shared_line_never_a_persons(world, ms):
-    """A Microsoft 365 person whose extension is a shared line isn't linked to it: a problem, not a login."""
-    admin = link(world, ms)
-    sales = admin.post("/api/extensions", json={"name": "Sales", "shared": True}).json()["ext"]
-    ms.members[GROUP] = [member("oid-s", "s@acme.example", sales)]
-    r = admin.post("/api/microsoft/sync").json()
-    assert r["counts"]["added"] == 0 and f"{sales} is a shared line" in json.dumps(r["problems"])

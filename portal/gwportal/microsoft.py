@@ -733,8 +733,7 @@ def _run(tenant_code: str, apply: bool) -> dict:
                     and lim["ext_min"] <= int(m["ext"]) <= lim["ext_max"]):
                 exts[m["ext"]] = NEW
     with db.connect() as conn:
-        result = plan(conn, link, members, admins, exts,
-                      frozenset(e for e, i in info.items() if i.get("shared")))
+        result = plan(conn, link, members, admins, exts)
         result["extensions"] = plan_extensions(conn, link, result, members, info, listed.get("caller_ids") or {},
                                                listed.get("sites") or [])
         result["directory"] = directory_entries(conn, link, members)
@@ -760,7 +759,7 @@ def _run(tenant_code: str, apply: bool) -> dict:
     return result
 
 
-def plan(conn, link, members: List[dict], admins: set, exts: Dict[str, str], shared_lines=frozenset()) -> dict:
+def plan(conn, link, members: List[dict], admins: set, exts: Dict[str, str]) -> dict:
     """What a sync does: actions (add, link, change, enable, disable) and
     the problems that stop someone being synced. Writes nothing."""
     tenant, tid, attr = link["tenant_code"], link["ms_tenant"], link["attribute"]
@@ -786,8 +785,6 @@ def plan(conn, link, members: List[dict], admins: set, exts: Dict[str, str], sha
                                                            "switched off"})
         elif r == "user" and m["ext"] not in exts:
             problems.append({"who": m["email"], "problem": f"there's no extension {m['ext']}"})
-        elif r == "user" and m["ext"] in shared_lines:
-            problems.append({"who": m["email"], "problem": f"{m['ext']} is a shared line, not a person's extension"})
         else:
             candidates.append({**m, "role": r, "ext": m["ext"] if r == "user" else None,
                                "ext_created": exts.get(m["ext"]) if r == "user" else None})

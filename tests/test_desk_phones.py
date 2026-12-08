@@ -53,6 +53,8 @@ def test_challenge_then_config(phones):
     # the code only: the phone adds the extension (it sent **20002000 with **2000 here)
     assert "linekey.2.pickup_value = **\n" in cfg and "features.pickup.direct_pickup_code = **" in cfg
     assert "static.security.trust_certificates = 1" in cfg
+    # every other account off, with no login or password (nothing set by hand stays signed in)
+    assert "account.2.enable = 0" in cfg and "account.2.password = \n" in cfg and "account.16.enable = 0" in cfg
     assert "static.security.cn_validation = 1" in cfg
 
 
@@ -217,48 +219,6 @@ def test_chosen_keys_rules(phones):
     assert pbx.get_db().execute("SELECT COUNT(*) FROM desk_keys WHERE tenant_id = 1 AND ext = '299'").fetchone()[0] == 0
 
 
-def test_shared_lines(phones):
-    """A shared line on a desk phone is an account of its own (TLS, SRTP, voicemail), on its key; only a shared
-    line can be one; a removed line's account is switched off; its password is hidden in the preview."""
-    main, pbx, op, acme_op, acme, code, pw = phones
-    assert op.post("/api/pbx/extensions", json={"ext": "250", "name": "Sales", "shared": True}).status_code == 200
-
-    def put(keys, **extra):
-        return op.put("/api/pbx/desk-keys/201", json={"keys": [{"position": p, "target": t, "kind": k} for p, t, k in keys],
-                                                      **extra})
-    assert put([(2, "202", "line")]).status_code == 400  # a person's extension isn't a line
-    assert put([(2, "250", "line"), (3, "250", "line")]).status_code == 400  # twice
-    assert put([(2, "250", "line"), (3, "202", "blf")]).status_code == 200
-    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
-    sales = pbx.get_db().execute("SELECT password FROM extensions WHERE tenant_id = 1 AND ext = '250'").fetchone()[0]
-    assert "account.2.enable = 1" in cfg and "account.2.user_name = 250" in cfg and f"account.2.password = {sales}" in cfg
-    assert "account.2.sip_server.1.transport_type = 2" in cfg and "account.2.srtp_encryption = 2" in cfg
-    assert "voice_mail.number.2 = *97" in cfg and "account.3.enable = 0" in cfg and "account.16.enable = 0" in cfg
-    assert "linekey.2.type = 15" in cfg and "linekey.2.line = 2" in cfg and "linekey.3.value = 202" in cfg
-    preview = op.get(f"/api/pbx/desk-phones/{MAC}/config.cfg").text
-    assert sales not in preview and "account.2.password = ********" in preview
-    # staff (keep_lines): busy lamps only, around the line, which stays
-    assert put([(2, "250", "line")], keep_lines=True).status_code == 400
-    assert put([(2, "203", "blf")], keep_lines=True).status_code == 400  # over the line
-    assert put([(4, "203", "blf")], keep_lines=True).status_code == 200  # 202's lamp gone, the line kept
-    keys = {k["position"]: (k["kind"], k["target"]) for k in op.get("/api/pbx/desk-keys/201").json()["keys"]}
-    assert keys == {2: ("line", "250"), 4: ("blf", "203")}
-    # removed by an admin: its account off, the password gone from the phone's settings
-    assert put([(4, "203", "blf")]).status_code == 200
-    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
-    assert "account.2.enable = 0" in cfg and sales not in cfg and "linekey.2.type = 0" in cfg
-    # the Asterisk side: more devices for it, and do not disturb / forwarding / take-over not from its devices
-    with pbx.get_db() as conn:
-        conf, plan = pbx.build_extensions_conf(conn), pbx.build_portal_dialplan(conn)
-    sales_conf = conf.split("[250]")[1].split("\n[")[0]
-    assert "set_var=PBX_SHARED=1" in sales_conf
-    assert f"max_contacts={pbx.SHARED_MAX_DEVICES}" in conf.split("[250](aor-ext)")[1].split("\n\n")[0]
-    assert f"max_contacts={pbx.MAX_DEVICES}" in conf.split("[201](aor-ext)")[1].split("\n\n")[0]
-    assert "PBX_SHARED=1" not in conf.split("[201]")[1].split("\n[")[0]
-    dnd = plan.split("exten => *78,1,Answer()")[1].split("exten =>")[0]
-    assert '"${PBX_SHARED}" = "1"]?shared' in dnd and "feature-not-avail-line" in plan
-
-
 def test_no_web_user_login(phones):
     """The Yealink's web "user" login (user/user from the factory) gets a long password nobody is shown: before
     the admin's (one setting, two lines), stable, new with a new provisioning password, hidden in the preview."""
@@ -276,3 +236,56 @@ def test_no_web_user_login(phones):
     op.post(f"/api/pbx/desk-phones/{MAC}/new-password")
     new = pbx.get_db().execute("SELECT prov_pass FROM desk_phones WHERE mac = ?", (MAC,)).fetchone()[0]
     assert user not in fetch(main, MAC, basic(MAC, new)).text
+
+
+def test_ring_group_keys(phones):
+    """A ring group key: a busy lamp for the group's number (its calls), answered with **<number>; only the
+    tenant's own ring groups (not a menu, not another tenant's); a deleted group leaves its key blank in place.
+    The dialplan marks each group's call with its tenant, and each tenant gets only its own hints and pickups."""
+    main, pbx, op, acme_op, acme, code, pw = phones
+    assert op.post("/api/pbx/ringgroups", json={"number": "650", "name": "Sales", "members": ["202", "203"]}).status_code == 200
+    menu = op.post("/api/pbx/ivr", json={"name": "Menu", "options": {"1": "202"}})
+    assert menu.status_code == 200
+    menu = menu.json()["number"]
+    assert acme_op.post("/api/pbx/ringgroups", json={"number": "651", "name": "Acme team", "members": ["201"]}).status_code == 200
+
+    def put(client, ext, keys):
+        return client.put(f"/api/pbx/desk-keys/{ext}",
+                          json={"keys": [{"position": p, "target": t, "kind": k} for p, t, k in keys]})
+    assert put(op, "201", [(2, menu, "group")]).status_code == 400  # a menu isn't a ring group
+    assert put(op, "201", [(2, "651", "group")]).status_code == 400  # Acme's
+    assert put(op, "201", [(2, "650", "nonsense")]).status_code == 400
+    r = put(op, "201", [(2, "650", "group"), (3, "202", "blf")])
+    assert r.status_code == 200 and {"number": "650", "name": "Sales"} in r.json()["groups"]
+    assert r.json()["keys"][0] == {"position": 2, "kind": "group", "target": "650", "name": "Sales", "site": "",
+                                   "label": "650 Sales", "active": True}
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "linekey.2.type = 16" in cfg and "linekey.2.value = 650" in cfg and "linekey.2.label = 650 Sales" in cfg
+    assert "linekey.2.pickup_value = **\n" in cfg and "linekey.3.value = 202" in cfg
+    # the dialplan: its lamp and **650 for the main tenant only; Acme's 651 under Acme's own mark
+    with pbx.get_db() as conn:
+        plan = pbx.build_portal_dialplan(conn)
+        main_t, acme_t = pbx.tenant_names(conn, 1), pbx.tenant_names(conn, acme)
+    mark, acme_mark = pbx.rg_mark(main_t, "650"), pbx.rg_mark(acme_t, "651")
+    assert mark != pbx.rg_mark(acme_t, "650")
+    main_hints = plan.split(f"[{main_t.hints}]")[1].split("\n[")[0]
+    acme_hints = plan.split(f"[{acme_t.hints}]")[1].split("\n[")[0]
+    assert f"exten => 650,hint,Custom:{mark}" in main_hints and "651" not in main_hints
+    assert f"exten => 651,hint,Custom:{acme_mark}" in acme_hints and "650,hint" not in acme_hints
+    main_features = plan.split(f"[{main_t.features}]")[1].split("\n[")[0]
+    acme_features = plan.split(f"[{acme_t.features}]")[1].split("\n[")[0]
+    assert f"exten => **650,1,Pickup({mark}@PICKUPMARK)" in main_features and "**651" not in main_features
+    assert f"exten => **651,1,Pickup({acme_mark}@PICKUPMARK)" in acme_features and "**650" not in acme_features
+    group = plan.split("exten => 650,1,NoOp(Ring group 650")[1].split("exten =>")[0]
+    assert f"Set(__PICKUPMARK={mark})" in group and f"Set(__RGMARK={mark})" in group
+    assert f"{pbx.REC_DIAL}{pbx.RG_DIAL}" in group
+    assert group.index("Set(__PICKUPMARK=)") > group.index("Dial(")  # cleared once nobody answered
+    from test_ceilings import jumps_bad
+    assert not jumps_bad(plan)
+    # a deleted group: blank, in its place
+    assert op.delete("/api/pbx/ringgroups/650").status_code == 200
+    keys = op.get("/api/pbx/desk-keys/201").json()["keys"]
+    assert keys[0]["target"] == "650" and keys[0]["active"] is False
+    cfg = fetch(main, MAC, basic(MAC, pw[MAC])).text
+    assert "linekey.2.type = 0" in cfg and "linekey.3.value = 202" in cfg
+    assert put(op, "201", [(2, "650", "group"), (3, "202", "blf")]).status_code == 200  # kept where it was
