@@ -42,7 +42,16 @@ def api_routing(me: Signed = Depends(admin)):
         "numbers": [pick(n, ("did", "label", "target")) for n in r["numbers"]],
         "limits": pick(r["limits"], ("group_min", "group_max", "menu_min", "menu_max", "hours_min", "hours_max")),
         "timezone": r["timezone"],
+        **_queues(me),
     }
+
+
+def _queues(me: Signed) -> dict:
+    r = gw.call(me.user, "GET", "/queues")
+    keys = ("number", "name", "strategy", "ring_time", "max_wait", "overflow", "members", "signed_in", "wrapup",
+            "max_callers", "announce")
+    return {"queues": [{k: q.get(k) for k in keys} for q in r["queues"]], "queue_strategies": r["strategies"],
+            "queue_sign_code": r["sign_code"]}
 
 
 def _save(me: Signed, request: Request, method: str, path: str, body: dict, what: str):
@@ -84,6 +93,39 @@ def api_delete_group(number: str, request: Request, me: Signed = Depends(admin))
     _saving(me.user)
     r = gw.call(me.user, "DELETE", f"/ringgroups/{number}")
     _audit(me, request, "ring group deleted", number)
+    return _done(r)
+
+
+# -- call queues ------------------------------------------------------------------------------------
+
+class Queue(BaseModel):
+    number: Optional[str] = None
+    name: str
+    strategy: str = "ringall"
+    ring_time: int = 20
+    max_wait: int = 300
+    overflow: str = ""
+    members: List[str] = []
+    wrapup: int = 5
+    max_callers: int = 0
+    announce: bool = True
+
+
+@router.post("/queues")
+def api_new_queue(req: Queue, request: Request, me: Signed = Depends(admin)):
+    return _save(me, request, "POST", "/queues", _body(req), "queue created")
+
+
+@router.put("/queues/{number}")
+def api_change_queue(number: str, req: Queue, request: Request, me: Signed = Depends(admin)):
+    return _save(me, request, "PUT", f"/queues/{number}", _body(req), "queue changed")
+
+
+@router.delete("/queues/{number}")
+def api_delete_queue(number: str, request: Request, me: Signed = Depends(admin)):
+    _saving(me.user)
+    r = gw.call(me.user, "DELETE", f"/queues/{number}")
+    _audit(me, request, "queue deleted", number)
     return _done(r)
 
 

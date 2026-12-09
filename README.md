@@ -1106,6 +1106,45 @@ updating moves its recordings into `t1001` (any started in that moment
 follow at the hourly clean-up) and copies its greetings and notice there,
 removing the old ones once Asterisk has reloaded.
 
+### Call queues (`backend/queues.py`)
+
+A queue (300-399) holds callers in line, with music and "you are caller
+number 2", until one of its members who is signed in is free. Who rings
+first: everyone at once, whoever has gone longest since their last call,
+whoever has taken fewest, each in turn, or in the order listed. Each try
+rings for the ring time; after the longest wait, or straight away with
+nobody signed in (or none of their phones connected), or with the queue
+full, the caller goes to the overflow (any destination, voicemail
+included; queues overflowing into each other stop after 5 hops). A member
+on a call or on do not disturb isn't rung; after a call each gets the
+break set (wrap-up) before the next.
+
+A member is rung through `Local/<login>@queue-member`: their phones, by
+their ring mode, and never their voicemail or forwards (anything that
+answered there would take the caller off the queue). Queues are numbers
+like any other: point an inbound number, menu option, business hours or
+call link at one, or dial it from a phone.
+
+Signing in and out: on the extension's page in the portal (staff their
+own), in the console's Queues tab (click a member), or by dialling **\*45**
+(all the extension's queues: out of them all if in any, else in to them
+all) or **\*45** + the queue's number. gwphones keeps who's in; the
+generated file lists only them. Asterisk asks gwphones through
+`/pbx-queue/toggle`, which answers this machine only, with the LCR token.
+
+Once, at the end of `/etc/asterisk/queues.conf`, after the service has
+been restarted (so `/etc/asterisk/portal/queues_portal.conf` exists: an
+include of a missing file makes Asterisk drop the whole of queues.conf):
+
+    #include portal/queues_portal.conf
+
+then `asterisk -rx "queue reload all"`. *45 says "agent-loginok" or
+"agent-loggedoff" (Asterisk's core sounds), and callers wait to the
+`default` music on hold. app_queue reloads only when the
+queues change, and callers waiting stay through it. A save says so if the
+include is missing. `asterisk -rx "queue show q1001-300"` shows a queue
+(q<tenant code>-<number>), its members and the callers waiting.
+
 ### Business hours (`backend/hours.py`)
 
 A schedule (400-499) sends calls to one place when open and another when

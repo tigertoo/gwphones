@@ -104,6 +104,7 @@ function ExtensionEditor({ ext, me, fwd, callerIds, sites, onChange }) {
       <CallerId ext={ext} callerIds={callerIds} onChange={onChange} />
       <Devices ext={ext.ext} admin={me.role === "admin"} />
       <Ringing ext={ext} onChange={onChange} />
+      <QueueSignIn ext={ext.ext} />
       <Forwarding ext={ext.ext} fwd={fwd} onChange={onChange} />
       <VoicemailEmail ext={ext} me={me} onChange={onChange} />
       <VoicemailAccess ext={ext} me={me} onChange={onChange} />
@@ -307,6 +308,32 @@ function Ringing({ ext, onChange }) {
         </select>
         <Button busy={a.busy} kind="secondary" onClick={save} disabled={value === current}>Save</Button>
       </div>
+      {a.show}
+    </div>
+  );
+}
+
+// Call queues this extension takes calls for: signed in or out of each. Shown only if it's in one.
+function QueueSignIn({ ext }) {
+  const [data, setData] = useState(null);
+  const a = useAction();
+  const load = useCallback(() => get(`/extensions/${ext}/queues`).then(setData).catch(() => setData(null)), [ext]);
+  useEffect(() => { load(); }, [load]);
+  if (!data || !data.queues.length) return null;
+  const sign = (q, on) => a.run(() => put(`/extensions/${ext}/queues/${q.number}`, { signed_in: on }),
+    on ? `Signed in to ${q.name}.` : `Signed out of ${q.name}.`).then((r) => r && load());
+  return (
+    <div className="block">
+      <h3>Call queues</h3>
+      <p className="small muted">Signed in, this extension takes the queue's calls. On a phone, dial
+        <strong> {data.sign_code}</strong> to sign in or out of them all.</p>
+      {data.queues.map((q) => (
+        <div key={q.number} className="inline-form">
+          <span className="grow">{q.number} · {q.name}: <strong>{q.signed_in ? "signed in" : "signed out"}</strong></span>
+          <Button busy={a.busy} kind="secondary" onClick={() => sign(q, !q.signed_in)}>
+            {q.signed_in ? "Sign out" : "Sign in"}</Button>
+        </div>
+      ))}
       {a.show}
     </div>
   );

@@ -4,6 +4,7 @@ import TenantsSection from "./TenantsSection";
 import { chooseTenant, forgetTenant, setShownTenant, tenantHeaders } from "./pbxTenant";
 import IvrSection from "./IvrSection";
 import HoursSection from "./HoursSection";
+import QueuesSection from "./QueuesSection";
 import RecordingsSection from "./RecordingsSection";
 import SaveToast, { busyText } from "./SaveToast";
 
@@ -19,6 +20,7 @@ const SECTIONS = [
   { key: "desk", label: "Desk Phones" },
   { key: "trunks", label: "Trunks & Outbound" },
   { key: "inbound", label: "Inbound & Ring Groups" },
+  { key: "queues", label: "Queues" },
   { key: "ivr", label: "IVR Menus" },
   { key: "hours", label: "Business Hours" },
   { key: "recordings", label: "Recordings" },
@@ -200,6 +202,7 @@ export default function PbxPanel({ apiBase, callNumber }) {
       {section === "desk" && <DeskPhonesSection {...props} />}
       {section === "trunks" && <TrunksSection {...props} />}
       {section === "inbound" && <InboundSection {...props} />}
+      {section === "queues" && <QueuesSection {...props} />}
       {section === "ivr" && <IvrSection {...props} />}
       {section === "hours" && <HoursSection {...props} />}
       {section === "recordings" && <RecordingsSection {...props} />}
@@ -1549,6 +1552,7 @@ function CallLinksSection({ config, send, busy, apiBase }) {
   const targets = [
     ...config.extensions.filter((e) => e.enabled).map((e) => ({ value: e.ext, label: `Extension ${e.ext} ${e.name}` })),
     ...config.ring_groups.map((g) => ({ value: g.number, label: `Ring group ${g.number} ${g.name}` })),
+    ...(config.queues || []).map((q) => ({ value: q.number, label: `Queue ${q.number} ${q.name}` })),
     ...config.ivr_menus.map((m) => ({ value: m.number, label: `IVR menu ${m.number} ${m.name}` })),
     ...config.business_hours.map((h) => ({ value: h.number, label: `Business hours ${h.number} ${h.name}` })),
   ];
@@ -1986,6 +1990,11 @@ function DestinationSelect({ config, value, onChange }) {
       <optgroup label="Ring groups">
         {config.ring_groups.map((g) => <option key={g.number} value={g.number}>{g.number} · {g.name}</option>)}
       </optgroup>
+      {(config.queues || []).length > 0 && (
+        <optgroup label="Queues">
+          {config.queues.map((q) => <option key={q.number} value={q.number}>{q.number} · {q.name}</option>)}
+        </optgroup>
+      )}
       <optgroup label="Extensions">
         {config.extensions.map((e) => (
           <option key={e.ext} value={e.ext}>{e.ext} · {e.name}{e.enabled ? "" : " (disabled)"}</option>
@@ -2008,7 +2017,8 @@ function InboundSection({ config, send, busy }) {
   const [group, setGroup] = useState(null); // null | { ...fields, isNew }
   const nameOf = (n) =>
     config.ring_groups.find((g) => g.number === n)?.name || config.extensions.find((e) => e.ext === n)?.name ||
-    config.ivr_menus.find((m) => m.number === n)?.name || config.business_hours.find((h) => h.number === n)?.name || "?";
+    config.ivr_menus.find((m) => m.number === n)?.name || config.business_hours.find((h) => h.number === n)?.name ||
+    (config.queues || []).find((q) => q.number === n)?.name || "?";
   const extName = (n) => config.extensions.find((e) => e.ext === n);
 
   const saveGroup = async () => {

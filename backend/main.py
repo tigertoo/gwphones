@@ -105,6 +105,13 @@ PORTAL_ROUTES = {
     ("GET", "/api/pbx/ivr/{number}/greeting"),
     ("PUT", "/api/pbx/ivr/{number}/greeting"),
     ("DELETE", "/api/pbx/ivr/{number}/greeting"),
+    # Call queues (queues.py): admins; staff sign themselves in and out (the portal checks it's their extension).
+    ("GET", "/api/pbx/queues"),
+    ("POST", "/api/pbx/queues"),
+    ("PUT", "/api/pbx/queues/{number}"),
+    ("DELETE", "/api/pbx/queues/{number}"),
+    ("GET", "/api/pbx/queues/agent/{ext}"),
+    ("PUT", "/api/pbx/queues/{number}/agent/{ext}"),
     ("POST", "/api/pbx/hours"),
     ("PUT", "/api/pbx/hours/{number}"),
     ("PUT", "/api/pbx/hours/{number}/override"),
@@ -162,7 +169,7 @@ if CORS_ORIGINS:
 # below rather than in each route, so a new route can't be left open by
 # mistake. The exceptions outside /api/ are /prov/ (pbx.py), the one-time
 # phone setup links behind the QR codes, /call/ (calllinks.py), the public
-# call link pages, /lcr/ (lcr.py), Asterisk's own route checks, and
+# call link pages, /lcr/ (lcr.py) and /pbx-queue/ (queues.py), Asterisk's own route checks and *45, and
 # /alert/ (alerts.py), alert calls for other services on the machine, which
 # only answer this machine.
 #
@@ -322,6 +329,12 @@ from pbx import router as pbx_router, public_router as pbx_public_router  # noqa
 
 app.include_router(pbx_router)
 app.include_router(pbx_public_router)
+
+# Call queues: /api/pbx/queues, and /pbx-queue/toggle for Asterisk's own *45 (this machine only).
+from queues import router as queues_router, public_router as queues_public_router  # noqa: E402
+
+app.include_router(queues_router)
+app.include_router(queues_public_router)
 
 # A tenant's company directory (directory.py): its details from Microsoft 365, via the portal.
 from directory import router as directory_router  # noqa: E402

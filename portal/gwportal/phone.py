@@ -293,6 +293,39 @@ def api_ring_mode(ext: str, req: RingMode, request: Request, me: Signed = Depend
     return _done(r)
 
 
+# -- call queues: signing in and out (staff their own, admins anyone's) ---------------------------
+
+class QueueSignIn(BaseModel):
+    signed_in: bool
+
+
+def _queue_ext(ext: str) -> str:
+    if not re.fullmatch(r"[0-9]{3,4}", ext or ""):
+        raise auth.Refused("Not found.", 404)
+    return ext
+
+
+@app.get("/api/extensions/{ext}/queues")
+def api_ext_queues(ext: str, request: Request, me: Signed = Depends(signed_in())):
+    """The queues the extension takes calls for, and whether it's signed in to each."""
+    _may(me, request, _queue_ext(ext))
+    r = gw.call(me.user, "GET", f"/queues/agent/{ext}")
+    return {"queues": [{k: q.get(k) for k in ("number", "name", "signed_in")} for q in r["queues"]],
+            "sign_code": r.get("sign_code", "")}
+
+
+@app.put("/api/extensions/{ext}/queues/{number}")
+def api_ext_queue_sign(ext: str, number: str, req: QueueSignIn, request: Request,
+                       me: Signed = Depends(signed_in())):
+    _may(me, request, _queue_ext(ext))
+    if not re.fullmatch(r"[0-9]{3}", number):
+        raise auth.Refused("Not found.", 404)
+    _saving(me.user)
+    r = gw.call(me.user, "PUT", f"/queues/{number}/agent/{ext}", json={"signed_in": req.signed_in})
+    _audit(me, request, "queue sign in" if req.signed_in else "queue sign out", f"{ext}: {number}")
+    return _done(r)
+
+
 # -- sites (admins) -------------------------------------------------------------------------------
 
 class Site(BaseModel):

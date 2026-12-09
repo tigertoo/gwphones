@@ -19,6 +19,11 @@ export function TargetSelect({ config, self, value, onChange, empty, schedules =
       <optgroup label="Ring group">
         {config.ring_groups.map((g) => <option key={g.number} value={g.number}>{g.number} · {g.name}</option>)}
       </optgroup>
+      {(config.queues || []).length > 0 && (
+        <optgroup label="Queue">
+          {config.queues.map((q) => <option key={q.number} value={q.number}>{q.number} · {q.name}{q.number === self ? " (this one)" : ""}</option>)}
+        </optgroup>
+      )}
       <optgroup label="Another menu">
         {config.ivr_menus.map((m) => (
           <option key={m.number} value={m.number}>{m.number} · {m.name}{m.number === self ? " (this one again)" : ""}</option>
@@ -42,7 +47,8 @@ export function describeTarget(config, t) {
   if (t === "hangup") return "hang up";
   if (t.startsWith("vm:")) return `voicemail ${t.slice(3)}`;
   const name = config.extensions.find((e) => e.ext === t)?.name || config.ring_groups.find((g) => g.number === t)?.name
-    || config.ivr_menus.find((m) => m.number === t)?.name || config.business_hours.find((h) => h.number === t)?.name;
+    || config.ivr_menus.find((m) => m.number === t)?.name || config.business_hours.find((h) => h.number === t)?.name
+    || (config.queues || []).find((q) => q.number === t)?.name;
   return name ? `${t} ${name}` : `${t} (gone)`;
 }
 

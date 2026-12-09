@@ -107,6 +107,8 @@ VOICEMAIL_CONF = os.path.join(GENERATED_DIR, "voicemail_portal.conf")
 # Parking lots of tenants other than the main one (which uses Asterisk's
 # own [default] lot), included from res_parking.conf.
 PARKING_CONF = os.path.join(GENERATED_DIR, "res_parking_portal.conf")
+# Call queues (queues.py): included at the end of /etc/asterisk/queues.conf
+QUEUES_CONF = os.path.join(GENERATED_DIR, "queues_portal.conf")
 VM_CONTEXT = "portal"
 # Where phones' SUBSCRIBEs for busy lamps (BLF) and presence are looked
 # up: only the hints, so a phone can watch an extension but can't reach
@@ -635,6 +637,23 @@ def get_db() -> sqlite3.Connection:
            -- `position` (2 up; 1 is their own line) a busy lamp for `target`, one of
            -- the tenant's extensions. Kept with the extension, so a new phone
            -- or model keeps them; nothing chosen, nothing shown.
+           -- Call queues (queues.py): callers wait in line for the members
+           -- signed in (members, less those in away), each a comma list of
+           -- extensions; after max_wait, or with nobody to answer, overflow.
+           CREATE TABLE IF NOT EXISTS queues (
+               tenant_id INTEGER NOT NULL,
+               number TEXT NOT NULL,
+               name TEXT NOT NULL,
+               strategy TEXT NOT NULL DEFAULT 'ringall',
+               ring_time INTEGER NOT NULL DEFAULT 20,
+               max_wait INTEGER NOT NULL DEFAULT 300,
+               overflow TEXT NOT NULL DEFAULT '',
+               members TEXT NOT NULL DEFAULT '',
+               away TEXT NOT NULL DEFAULT '',
+               wrapup INTEGER NOT NULL DEFAULT 5,
+               max_callers INTEGER NOT NULL DEFAULT 0,
+               announce INTEGER NOT NULL DEFAULT 1,
+               PRIMARY KEY (tenant_id, number));
            CREATE TABLE IF NOT EXISTS desk_keys (
                tenant_id INTEGER NOT NULL,
                ext TEXT NOT NULL,
@@ -910,7 +929,8 @@ def destinations(conn, tenant: Optional[int] = None) -> dict:
             "active": {r["ext"] for r in q("SELECT ext FROM extensions WHERE enabled = 1 AND tenant_id = ?")},
             "groups": {r["number"] for r in q("SELECT number FROM ring_groups WHERE tenant_id = ?")},
             "menus": {r["number"] for r in q("SELECT number FROM ivr_menus WHERE tenant_id = ?")},
-            "hours": {r["number"] for r in q("SELECT number FROM business_hours WHERE tenant_id = ?")}}
+            "hours": {r["number"] for r in q("SELECT number FROM business_hours WHERE tenant_id = ?")},
+            "queues": {r["number"] for r in q("SELECT number FROM queues WHERE tenant_id = ?")}}
 
 
 def target_goto(target: str, d: dict, t: TenantNames = MAIN_NAMES) -> Optional[str]:
@@ -922,7 +942,7 @@ def target_goto(target: str, d: dict, t: TenantNames = MAIN_NAMES) -> Optional[s
         return f"VoiceMail({target[3:]}@{t.vm},u)" if target[3:] in d["active"] else None
     if target in d["active"]:
         return f"Goto({t.call_ext},{target},1)"
-    if target in d["groups"]:
+    if target in d["groups"] or target in d.get("queues", ()):  # queues are dialled there too (queues.py)
         return f"Goto({t.ringgroups},{target},1)"
     if target in d["menus"]:
         return f"Goto({t.ivr(target)},s,1)"
@@ -939,11 +959,11 @@ def check_target(conn, target: str, *, extras: bool = False, schedules: bool = T
     count to stop a loop. itself: a menu may send callers back to itself."""
     target = (target or "").strip()
     d = destinations(conn, tenant)
-    ok = (target in d["exts"] or target in d["groups"] or target in d["menus"]
+    ok = (target in d["exts"] or target in d["groups"] or target in d["queues"] or target in d["menus"]
           or (schedules and target in d["hours"]) or (itself and target == itself)
           or (extras and (target == "hangup" or (target.startswith("vm:") and target[3:] in d["exts"]))))
     if not ok:
-        what = "an extension, ring group or IVR menu" + (" or business hours" if schedules else "")
+        what = "an extension, ring group, queue or IVR menu" + (" or business hours" if schedules else "")
         raise HTTPException(400, f"{target or 'That'} isn't {what}" + (", voicemail box or hang up." if extras else "."))
     return target
 
@@ -1457,7 +1477,7 @@ def _group_numbers(conn, tenant: int) -> List[str]:
                                               (tenant,))]
 
 
-def _features_context(t: TenantNames, groups: Optional[List[str]] = None) -> List[str]:
+def _features_context(t: TenantNames, groups: Optional[List[str]] = None, has_queues: bool = False) -> List[str]:
     """Feature codes, dialled from an extension. ME is the extension that
     dialled, from its endpoint (PBX_EXT), never the caller ID, which a
     phone could set to anything."""
@@ -1530,6 +1550,9 @@ def _features_context(t: TenantNames, groups: Optional[List[str]] = None) -> Lis
     # **<ring group>: its call ringing on a member's phone (PICKUPMARK, set by the group: the tenant's own only)
     for n in groups or []:
         out += [f"exten => **{n},1,Pickup({rg_mark(t, n)}@PICKUPMARK)", *nothing]
+    if has_queues:  # *45: signing in and out of its queues (queues.py)
+        import queues
+        out += queues.feature_lines(t)
     return out
 
 
@@ -1843,6 +1866,8 @@ def _ringgroups_context(conn, t: TenantNames) -> List[str]:
             for r in conn.execute("SELECT number FROM ivr_menus WHERE tenant_id = ? ORDER BY number", (t.id,))]
     out += [f"exten => {r['number']},1,Goto({t.hours(r['number'])},s,1)"
             for r in conn.execute("SELECT number FROM business_hours WHERE tenant_id = ? ORDER BY number", (t.id,))]
+    import queues
+    out += queues.dialplan(conn, t)
     return out
 
 
@@ -1902,7 +1927,8 @@ def build_portal_dialplan(conn) -> str:
     for t in tenants:
         out += [""] + _call_ext_context(t)
     for t in tenants:
-        out += [""] + _features_context(t, _group_numbers(conn, t.id))
+        out += [""] + _features_context(t, _group_numbers(conn, t.id),
+                                        bool(__import__("queues").queue_numbers(conn, t.id)))
     for t in tenants:
         out += [""] + _click_to_call_contexts(t)
     out += [""] + _weblinks_context(conn, notices)
@@ -1911,6 +1937,7 @@ def build_portal_dialplan(conn) -> str:
     out += [""] + _rec_context()
     out += [""] + _ring_ext_context()
     out += [""] + _rg_state_context()
+    out += [""] + __import__("queues").member_context()
     for t in tenants:
         out += _ringgroups_context(conn, t) + _ivr_contexts(conn, t) + _hours_contexts(conn, t)
     for t in tenants:
@@ -2027,7 +2054,8 @@ def generate_config(conn) -> Dict[str, str]:
     return {EXT_CONF: build_extensions_conf(conn),
             PORTAL_DIALPLAN: build_portal_dialplan(conn),
             VOICEMAIL_CONF: build_voicemail_conf(conn),
-            PARKING_CONF: build_parking_conf(conn)}
+            PARKING_CONF: build_parking_conf(conn),
+            QUEUES_CONF: __import__("queues").build_queues_conf(conn)}
 
 
 def _unchanged(path: str, content: str) -> bool:
@@ -2044,6 +2072,8 @@ def _deliver_local(files: Dict[str, str]) -> Tuple[bool, List[str]]:
     # Parking is reloaded only when its lots change, never on an everyday
     # save: calls may be parked.
     parking_changed = PARKING_CONF in files and not _unchanged(PARKING_CONF, files[PARKING_CONF])
+    # Queues likewise, only when they change (a waiting caller stays through a reload).
+    queues_changed = QUEUES_CONF in files and not _unchanged(QUEUES_CONF, files[QUEUES_CONF])
     try:
         for path, content in files.items():
             _write_conf(path, content)
@@ -2061,6 +2091,9 @@ def _deliver_local(files: Dict[str, str]) -> Tuple[bool, List[str]]:
         out = asterisk_cli("voicemail reload")
         if out is None or "No such command" in out:
             messages.append("Voicemail didn't reload: is app_voicemail installed (apt install asterisk-voicemail)?")
+        if queues_changed:
+            import queues
+            messages += queues.reload_queues(files[QUEUES_CONF])
         if parking_changed:
             out = asterisk_cli("module reload res_parking.so")
             if out is None or "No such" in out or "not found" in out.lower():
@@ -2538,6 +2571,9 @@ def _used_as_target(conn, number: str) -> Optional[str]:
     for h in conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number", (tid,)):
         if number in (h["open_target"], h["closed_target"]) or f"vm:{number}" in (h["open_target"], h["closed_target"]):
             return f"used in business hours {h['number']} ({h['name']})"
+    for qu in conn.execute("SELECT number, name, overflow FROM queues WHERE tenant_id = ? ORDER BY number", (tid,)):
+        if qu["number"] != number and qu["overflow"] in (number, f"vm:{number}"):
+            return f"where queue {qu['number']} ({qu['name']}) sends callers it can't answer"
     return None
 
 
@@ -2740,7 +2776,7 @@ def api_delete_tenant(tenant_id: int, req: TenantDelete):
         logins = [t.login(x["ext"]) for x in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tenant_id,))]
         phones = conn.execute("SELECT mac, rps_id FROM desk_phones WHERE tenant_id = ?", (tenant_id,)).fetchall()
         for table in (*TENANT_TABLES, "sites", "tenant_settings", "apply_pending", "contacts", "directory_extras",
-                      "desk_keys"):
+                      "desk_keys", "queues"):
             conn.execute(f"DELETE FROM {table} WHERE tenant_id = ?", (tenant_id,))
         for p in phones:
             conn.execute("DELETE FROM desk_firmware_attempts WHERE mac = ?", (p["mac"],))
@@ -2869,6 +2905,8 @@ def api_config():
                                 "open_now": hours_open_now(r)}
                                for r in conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number",
                                                      (tid,))],
+            "queues": [__import__("queues").view(r) for r in
+                       conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (tid,))],
             "tenant": _tenant_json(conn.execute("SELECT * FROM tenants WHERE id = ?", (tid,)).fetchone()),
             "tenants": [_tenant_json(r) for r in conn.execute("SELECT * FROM tenants WHERE status != 'deleted' "
                                                               "ORDER BY id")],
@@ -3290,12 +3328,15 @@ def api_routing():
         groups = conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         menus = conn.execute("SELECT * FROM ivr_menus WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         hours = conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
+        queue_rows = conn.execute("SELECT number, name FROM queues WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         numbers = conn.execute("SELECT did, label, target FROM inbound_routes WHERE tenant_id = ? ORDER BY did",
                                (tid,)).fetchall()
     places = ([{"value": e["ext"], "label": f"{e['ext']} · {e['name']}", "kind": "extension",
                 "enabled": bool(e["enabled"])} for e in exts]
               + [{"value": g["number"], "label": f"{g['number']} · {g['name']}", "kind": "group", "enabled": True}
                  for g in groups]
+              + [{"value": q["number"], "label": f"{q['number']} · {q['name']}", "kind": "queue", "enabled": True}
+                 for q in queue_rows]
               + [{"value": m["number"], "label": f"{m['number']} · {m['name']}", "kind": "menu", "enabled": True}
                  for m in menus]
               + [{"value": h["number"], "label": f"{h['number']} · {h['name']}", "kind": "hours", "enabled": True}
@@ -3695,6 +3736,8 @@ def api_delete_extension(ext: str):
         conn.execute("DELETE FROM desk_keys WHERE ext = ? AND tenant_id = ?", (ext, tid))  # its own; keys others
         # chose for it stay, blank, until the number is back or they change them
         conn.execute("UPDATE ring_groups SET voicemail = '' WHERE voicemail = ? AND tenant_id = ?", (ext, tid))
+        import queues
+        queues.forget_extension(conn, tid, ext)
         _revoke_setup_links(conn, ext)
         conn.commit()
         _clear_forwarding(tenant_names(conn, tid), ext)
