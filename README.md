@@ -765,7 +765,7 @@ is in memory, so a restart may send one more alert.
 
 Calls to an extension that aren't answered within 30 seconds, or reach a
 busy or offline phone, go to that extension's voicemail. A ring group can
-send its unanswered calls to one extension's mailbox (set on the group).
+send its unanswered calls to a mailbox, or anywhere else (set on the group).
 Dial **\*97** to check your own voicemail and **\*98** for any mailbox; both
 ask for the PIN, which is on the extension's setup card (**New voicemail
 PIN** changes it; changing it from the phone's voicemail menu isn't
@@ -1106,31 +1106,36 @@ updating moves its recordings into `t1001` (any started in that moment
 follow at the hourly clean-up) and copies its greetings and notice there,
 removing the old ones once Asterisk has reloaded.
 
-### Call queues (`backend/queues.py`)
+### Ring groups that queue (`backend/queues.py`)
 
-A queue (300-399) holds callers in line, with music and "you are caller
-number 2", until one of its members who is signed in is free. Who rings
-first: everyone at once, whoever has gone longest since their last call,
-whoever has taken fewest, each in turn, or in the order listed. Each try
-rings for the ring time; after the longest wait, or straight away with
-nobody signed in (or none of their phones connected), or with the queue
-full, the caller goes to the overflow (any destination, voicemail
-included; queues overflowing into each other stop after 5 hops). A member
-on a call or on do not disturb isn't rung; after a call each gets the
-break set (wrap-up) before the next.
+A ring group rings its members all at once, one after another (hunt), or
+as a **queue**: callers wait in line, with music and "you are caller
+number 2", until a member who is signed in is free. Who rings first:
+everyone signed in at once, whoever has gone longest since their last
+call, whoever has taken fewest, each in turn, or in the order ticked.
+Each try rings for the ring time. After the longest wait, straight away
+with nobody signed in (or none of their phones connected), or with the
+queue full, the caller goes where the group sends calls nobody answers.
+A member on a call or on do not disturb isn't rung; after a call each
+gets the break set (wrap-up) before the next.
 
-A member is rung through `Local/<login>@queue-member`: their phones, by
-their ring mode, and never their voicemail or forwards (anything that
-answered there would take the caller off the queue). Queues are numbers
-like any other: point an inbound number, menu option, business hours or
-call link at one, or dial it from a phone.
+Every ring group's "if nobody answers" is a destination of any kind
+(voicemail, another group, a menu, ...), not only a voicemail box; the
+voicemail boxes groups had became that (`vm:<ext>`). Groups sending calls
+on to each other stop after 5 hops.
 
-Signing in and out: on the extension's page in the portal (staff their
-own), in the console's Queues tab (click a member), or by dialling **\*45**
-(all the extension's queues: out of them all if in any, else in to them
-all) or **\*45** + the queue's number. gwphones keeps who's in; the
-generated file lists only them. Asterisk asks gwphones through
-`/pbx-queue/toggle`, which answers this machine only, with the LCR token.
+A queue's member is rung through `Local/<login>@queue-member`: their
+phones, by their ring mode, and never their voicemail or forwards
+(anything that answered there would take the caller off the queue). The
+group's desk phone key lamp and **<group> pickup work as for any group.
+
+Signing in and out (queues only; ordinary groups ring everyone): on the
+extension's page in the portal (staff their own), in the console's ring
+groups (click a member), or by dialling **\*45** (all the extension's
+queues: out of them all if in any, else in to them all) or **\*45** +
+the group's number. gwphones keeps who's in; the generated file lists
+only them. Asterisk asks gwphones through `/pbx-queue/toggle`, which
+answers this machine only, with the LCR token.
 
 Once, at the end of `/etc/asterisk/queues.conf`, after the service has
 been restarted (so `/etc/asterisk/portal/queues_portal.conf` exists: an
@@ -1140,9 +1145,9 @@ include of a missing file makes Asterisk drop the whole of queues.conf):
 
 then `asterisk -rx "queue reload all"`. *45 says "agent-loginok" or
 "agent-loggedoff" (Asterisk's core sounds), and callers wait to the
-`default` music on hold. app_queue reloads only when the
-queues change, and callers waiting stay through it. A save says so if the
-include is missing. `asterisk -rx "queue show q1001-300"` shows a queue
+`default` music on hold. app_queue reloads only when the queues change,
+and callers waiting stay through it. A save says so if the include is
+missing. `asterisk -rx "queue show q1001-600"` shows a group's queue
 (q<tenant code>-<number>), its members and the callers waiting.
 
 ### Business hours (`backend/hours.py`)

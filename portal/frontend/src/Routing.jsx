@@ -11,7 +11,7 @@ import { Button, Field, Message, useAction } from "./ui";
 const DAYS = [["mon", "Monday"], ["tue", "Tuesday"], ["wed", "Wednesday"], ["thu", "Thursday"], ["fri", "Friday"],
   ["sat", "Saturday"], ["sun", "Sunday"]];
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*", "#"];
-const KINDS = [["extension", "Ring an extension"], ["group", "Ring group"], ["queue", "Queue"], ["menu", "Menu"], ["hours", "Opening hours"],
+const KINDS = [["extension", "Ring an extension"], ["group", "Ring group"], ["menu", "Menu"], ["hours", "Opening hours"],
   ["voicemail", "Voicemail"], ["hangup", "Other"]];
 
 export function Routing() {
@@ -26,7 +26,7 @@ export function Routing() {
     <section>
       <h2>Call routing</h2>
       <div className="seg" role="tablist">
-        {[["hours", "Opening hours"], ["menus", "Menus"], ["groups", "Ring groups"], ["queues", "Queues"], ["numbers", "Numbers"],
+        {[["hours", "Opening hours"], ["menus", "Menus"], ["groups", "Ring groups"], ["numbers", "Numbers"],
           ["links", "Call links"]].map(([k, label]) => (
           <button key={k} role="tab" aria-selected={part === k} className={`seg-btn ${part === k ? "seg-on" : ""}`}
             onClick={() => setPart(k)}>{label}</button>
@@ -35,7 +35,6 @@ export function Routing() {
       {part === "hours" && <HoursList data={data} onChange={load} />}
       {part === "menus" && <Menus data={data} onChange={load} />}
       {part === "groups" && <Groups data={data} onChange={load} />}
-      {part === "queues" && <Queues data={data} onChange={load} />}
       {part === "numbers" && <Numbers data={data} onChange={load} />}
       {part === "links" && <CallLinks data={data} />}
     </section>
@@ -361,7 +360,10 @@ function Groups({ data, onChange }) {
   const [making, setMaking] = useState(false);
   return (
     <>
-      <p className="small muted">Several phones ringing for one number: all at once, or one after another.</p>
+      <p className="small muted">Several phones ringing for one number: all at once, one after another, or as a
+        queue, where callers wait in line with music for whoever is signed in and free. Staff sign in and out of a
+        queue on their phone page, or by dialling <strong>{data.sign_code}</strong> (all their queues) or
+        <strong> {data.sign_code}</strong> and the group's number.</p>
       <ul className="list">
         {data.ring_groups.map((g) => <GroupItem key={g.number} g={g} data={data} onChange={onChange} />)}
       </ul>
@@ -378,7 +380,9 @@ function GroupItem({ g, data, onChange }) {
       <button className="row-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="ext">{g.number}</span>
         <span className="grow">{g.name}<span className="small muted block">
-          {g.strategy === "hunt" ? "One after another" : "All at once"}: {g.members.join(", ")}</span></span>
+          {HOW[g.strategy]}: {g.strategy === "queue"
+            ? `${g.signed_in.length ? g.signed_in.join(", ") : "nobody"} signed in of ${g.members.join(", ")}`
+            : g.members.join(", ")} · then {g.overflow ? describe(data, g.overflow) : "hang up"}</span></span>
       </button>
       {open && <div className="editor"><GroupEditor data={data} g={g} onDone={() => { setOpen(false); onChange(); }}
         onCancel={() => setOpen(false)} /></div>}
@@ -386,17 +390,26 @@ function GroupItem({ g, data, onChange }) {
   );
 }
 
+const HOW = { ringall: "All at once", hunt: "One after another", queue: "Queue" };
+
 function GroupEditor({ data, g, onDone, onCancel }) {
   const exts = data.destinations.filter((d) => d.kind === "extension");
   const [name, setName] = useState(g?.name || "");
   const [members, setMembers] = useState(g?.members || []);
   const [strategy, setStrategy] = useState(g?.strategy || "ringall");
   const [ringTime, setRingTime] = useState(g?.ring_time || 25);
-  const [voicemail, setVoicemail] = useState(g?.voicemail || "");
+  const [overflow, setOverflow] = useState(g?.overflow || "");
+  const [order, setOrder] = useState(g?.queue_order || "ringall");
+  const [maxWait, setMaxWait] = useState(g ? Math.round(g.max_wait / 6) / 10 : 5);
+  const [wrapup, setWrapup] = useState(g?.wrapup ?? 5);
+  const [maxCallers, setMaxCallers] = useState(g?.max_callers ?? 0);
+  const [announce, setAnnounce] = useState(g ? g.announce : true);
+  const queue = strategy === "queue";
   const a = useAction();
   const toggle = (ext) => setMembers(members.includes(ext) ? members.filter((m) => m !== ext) : [...members, ext]);
   const save = async () => {
-    const body = { name, members, strategy, ring_time: Number(ringTime), voicemail };
+    const body = { name, members, strategy, ring_time: Number(ringTime), overflow, queue_order: order,
+      max_wait: Math.round(Number(maxWait) * 60), wrapup: Number(wrapup), max_callers: Number(maxCallers), announce };
     const r = await a.run(() => (g ? put(`/groups/${g.number}`, body) : post("/groups", body)), "Saved.");
     if (r) onDone();
   };
@@ -410,9 +423,12 @@ function GroupEditor({ data, g, onDone, onCancel }) {
       <Field label="Name"><input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Sales" /></Field>
       <div className="block">
         <h3>Who rings</h3>
+        {queue && <p className="small muted">Only those signed in are rung. Someone added starts signed in.</p>}
         {exts.map((e) => (
           <label key={e.value} className="check">
             <input type="checkbox" checked={members.includes(e.value)} onChange={() => toggle(e.value)} /> {e.label}
+            {queue && g?.strategy === "queue" && g.members.includes(e.value) && !g.signed_in.includes(e.value)
+              ? <span className="muted"> (signed out)</span> : null}
           </label>
         ))}
       </div>
@@ -420,117 +436,39 @@ function GroupEditor({ data, g, onDone, onCancel }) {
         <select value={strategy} onChange={(e) => setStrategy(e.target.value)}>
           <option value="ringall">All at once</option>
           <option value="hunt">One after another, in the order ticked</option>
+          <option value="queue">Queue: callers wait in line for whoever is free</option>
         </select>
       </Field>
-      <Field label="Ring for (seconds)"><input type="number" min={5} max={120} value={ringTime} onChange={(e) => setRingTime(e.target.value)} /></Field>
-      <Field label="If nobody answers, leave a voicemail for">
-        <select value={voicemail} onChange={(e) => setVoicemail(e.target.value)}>
-          <option value="">Nobody: the caller hears it ring out</option>
-          {exts.map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
-        </select>
+      {queue && (
+        <Field label="Who rings first">
+          <select value={order} onChange={(e) => setOrder(e.target.value)}>
+            {Object.entries(data.queue_orders).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+          </select>
+        </Field>
+      )}
+      <Field label={queue ? "Ring each try for (seconds)" : "Ring for (seconds)"}>
+        <input type="number" min={5} max={120} value={ringTime} onChange={(e) => setRingTime(e.target.value)} /></Field>
+      {queue && (
+        <>
+          <Field label="Longest wait (minutes)"><input type="number" min={0.5} max={60} step={0.5} value={maxWait}
+            onChange={(e) => setMaxWait(e.target.value)} /></Field>
+          <Field label="Break after each call (seconds)"><input type="number" min={0} max={600} value={wrapup}
+            onChange={(e) => setWrapup(e.target.value)} /></Field>
+          <Field label="Most callers waiting (0: no limit)"><input type="number" min={0} max={100} value={maxCallers}
+            onChange={(e) => setMaxCallers(e.target.value)} /></Field>
+          <label className="check"><input type="checkbox" checked={announce} onChange={(e) => setAnnounce(e.target.checked)} /> Tell
+            callers their place in the queue</label>
+        </>
+      )}
+      <Field label={queue ? "After the longest wait, or with nobody signed in" : "If nobody answers"}>
+        <Destination data={data} value={overflow} onChange={setOverflow} empty="Hang up" self={g?.number}
+          label="If nobody answers" />
       </Field>
       {a.show}
       <div className="buttons">
         <Button busy={a.busy} disabled={!name.trim() || !members.length} onClick={save}>Save</Button>
         <Button kind="secondary" onClick={onCancel}>Cancel</Button>
         {g && <Button kind="danger" busy={a.busy} onClick={remove}>Delete</Button>}
-      </div>
-    </div>
-  );
-}
-
-// -- call queues ---------------------------------------------------------------------------------------
-
-function Queues({ data, onChange }) {
-  const [making, setMaking] = useState(false);
-  return (
-    <>
-      <p className="small muted">Callers wait in line, with music and their place in the queue, until someone signed
-        in is free. Staff sign in and out on their phone page, or by dialling <strong>{data.queue_sign_code}</strong>
-        (all their queues) or <strong>{data.queue_sign_code}</strong> and the queue's number. Anyone on a call, or on
-        do not disturb, isn't rung.</p>
-      <ul className="list">
-        {data.queues.map((q) => <QueueItem key={q.number} q={q} data={data} onChange={onChange} />)}
-      </ul>
-      {making ? <QueueEditor data={data} onDone={() => { setMaking(false); onChange(); }} onCancel={() => setMaking(false)} />
-        : <Button kind="secondary" onClick={() => setMaking(true)}>New queue</Button>}
-    </>
-  );
-}
-
-function QueueItem({ q, data, onChange }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <li className={`row ${open ? "row-open" : ""}`}>
-      <button className="row-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span className="ext">{q.number}</span>
-        <span className="grow">{q.name}<span className="small muted block">
-          Signed in: {q.signed_in.length ? q.signed_in.join(", ") : "nobody"} of {q.members.join(", ")} ·
-          then {describe(data, q.overflow) === "nowhere" ? "hang up" : describe(data, q.overflow)}</span></span>
-      </button>
-      {open && <div className="editor"><QueueEditor data={data} q={q} onDone={() => { setOpen(false); onChange(); }}
-        onCancel={() => setOpen(false)} /></div>}
-    </li>
-  );
-}
-
-function QueueEditor({ data, q, onDone, onCancel }) {
-  const exts = data.destinations.filter((d) => d.kind === "extension");
-  const [name, setName] = useState(q?.name || "");
-  const [members, setMembers] = useState(q?.members || []);
-  const [strategy, setStrategy] = useState(q?.strategy || "ringall");
-  const [ringTime, setRingTime] = useState(q?.ring_time || 20);
-  const [maxWait, setMaxWait] = useState(q ? Math.round(q.max_wait / 60 * 10) / 10 : 5);
-  const [overflow, setOverflow] = useState(q?.overflow || "");
-  const [wrapup, setWrapup] = useState(q?.wrapup ?? 5);
-  const [maxCallers, setMaxCallers] = useState(q?.max_callers ?? 0);
-  const [announce, setAnnounce] = useState(q ? q.announce : true);
-  const a = useAction();
-  const toggle = (ext) => setMembers(members.includes(ext) ? members.filter((m) => m !== ext) : [...members, ext]);
-  const save = async () => {
-    const body = { name, members, strategy, ring_time: Number(ringTime), max_wait: Math.round(Number(maxWait) * 60),
-      overflow, wrapup: Number(wrapup), max_callers: Number(maxCallers), announce };
-    const r = await a.run(() => (q ? put(`/queues/${q.number}`, body) : post("/queues", body)), "Saved.");
-    if (r) onDone();
-  };
-  const remove = async () => {
-    if (!window.confirm(`Delete queue ${q.number} (${q.name})?`)) return;
-    const r = await a.run(() => del(`/queues/${q.number}`), "Deleted.");
-    if (r) onDone();
-  };
-  return (
-    <div className="card">
-      <Field label="Name"><input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Support" /></Field>
-      <div className="block">
-        <h3>Who takes the calls</h3>
-        <p className="small muted">Only those signed in are rung. Someone added here starts signed in.</p>
-        {exts.map((e) => (
-          <label key={e.value} className="check">
-            <input type="checkbox" checked={members.includes(e.value)} onChange={() => toggle(e.value)} /> {e.label}
-            {q && q.members.includes(e.value) && !q.signed_in.includes(e.value) ? <span className="muted"> (signed out)</span> : null}
-          </label>
-        ))}
-      </div>
-      <Field label="Who rings first">
-        <select value={strategy} onChange={(e) => setStrategy(e.target.value)}>
-          {Object.entries(data.queue_strategies).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-        </select>
-      </Field>
-      <Field label="Ring each try for (seconds)"><input type="number" min={5} max={120} value={ringTime} onChange={(e) => setRingTime(e.target.value)} /></Field>
-      <Field label="Longest wait (minutes)"><input type="number" min={0.5} max={60} step={0.5} value={maxWait} onChange={(e) => setMaxWait(e.target.value)} /></Field>
-      <Field label="Then, or with nobody signed in">
-        <Destination data={data} value={overflow} onChange={setOverflow} empty="Hang up" self={q?.number}
-          label="Then, or with nobody signed in" />
-      </Field>
-      <Field label="Break after each call (seconds)"><input type="number" min={0} max={600} value={wrapup} onChange={(e) => setWrapup(e.target.value)} /></Field>
-      <Field label="Most callers waiting (0: no limit)"><input type="number" min={0} max={100} value={maxCallers} onChange={(e) => setMaxCallers(e.target.value)} /></Field>
-      <label className="check"><input type="checkbox" checked={announce} onChange={(e) => setAnnounce(e.target.checked)} /> Tell callers
-        their place in the queue</label>
-      {a.show}
-      <div className="buttons">
-        <Button busy={a.busy} disabled={!name.trim() || !members.length} onClick={save}>Save</Button>
-        <Button kind="secondary" onClick={onCancel}>Cancel</Button>
-        {q && <Button kind="danger" busy={a.busy} onClick={remove}>Delete</Button>}
       </div>
     </div>
   );

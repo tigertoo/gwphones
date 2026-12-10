@@ -171,6 +171,7 @@ EXT_MIN, EXT_MAX = 200, 299
 EXT_PLANS = {"3": {"min": 200, "max": 299, "pattern": "_2XX", "regex": "2[0-9][0-9]"},
              "4": {"min": 2000, "max": 8999, "pattern": "_[2-8]XXX", "regex": "[2-8][0-9]{3}"}}
 GROUP_MIN, GROUP_MAX = 600, 699
+MAX_GROUP_HOPS = 5  # ring groups sending unanswered calls on to each other: a loop ends after this many
 # IVR menus: 5XX (7XX is Asterisk's default parking lot).
 MENU_MIN, MENU_MAX = 500, 599
 MENU_KEYS = "1234567890*#"
@@ -637,23 +638,6 @@ def get_db() -> sqlite3.Connection:
            -- `position` (2 up; 1 is their own line) a busy lamp for `target`, one of
            -- the tenant's extensions. Kept with the extension, so a new phone
            -- or model keeps them; nothing chosen, nothing shown.
-           -- Call queues (queues.py): callers wait in line for the members
-           -- signed in (members, less those in away), each a comma list of
-           -- extensions; after max_wait, or with nobody to answer, overflow.
-           CREATE TABLE IF NOT EXISTS queues (
-               tenant_id INTEGER NOT NULL,
-               number TEXT NOT NULL,
-               name TEXT NOT NULL,
-               strategy TEXT NOT NULL DEFAULT 'ringall',
-               ring_time INTEGER NOT NULL DEFAULT 20,
-               max_wait INTEGER NOT NULL DEFAULT 300,
-               overflow TEXT NOT NULL DEFAULT '',
-               members TEXT NOT NULL DEFAULT '',
-               away TEXT NOT NULL DEFAULT '',
-               wrapup INTEGER NOT NULL DEFAULT 5,
-               max_callers INTEGER NOT NULL DEFAULT 0,
-               announce INTEGER NOT NULL DEFAULT 1,
-               PRIMARY KEY (tenant_id, number));
            CREATE TABLE IF NOT EXISTS desk_keys (
                tenant_id INTEGER NOT NULL,
                ext TEXT NOT NULL,
@@ -697,6 +681,16 @@ def get_db() -> sqlite3.Connection:
                    "extensions ADD COLUMN setup_email TEXT NOT NULL DEFAULT ''",
                    "extensions ADD COLUMN outbound_cid TEXT NOT NULL DEFAULT ''",
                    "ring_groups ADD COLUMN voicemail TEXT NOT NULL DEFAULT ''",
+                   # where its unanswered calls go (any destination; was voicemail, an extension's box)
+                   "ring_groups ADD COLUMN overflow TEXT NOT NULL DEFAULT ''",
+                   # strategy 'queue' (queues.py): callers wait in line for the members signed in (members
+                   # less away); who rings first, the longest wait, the break after a call, the most waiting
+                   "ring_groups ADD COLUMN queue_order TEXT NOT NULL DEFAULT 'ringall'",
+                   "ring_groups ADD COLUMN max_wait INTEGER NOT NULL DEFAULT 300",
+                   "ring_groups ADD COLUMN wrapup INTEGER NOT NULL DEFAULT 5",
+                   "ring_groups ADD COLUMN max_callers INTEGER NOT NULL DEFAULT 0",
+                   "ring_groups ADD COLUMN announce INTEGER NOT NULL DEFAULT 1",
+                   "ring_groups ADD COLUMN away TEXT NOT NULL DEFAULT ''",
                    "extensions ADD COLUMN record INTEGER NOT NULL DEFAULT 0",
                    # *97 from the extension's own phones without the PIN
                    "extensions ADD COLUMN vm_nopin INTEGER NOT NULL DEFAULT 0",
@@ -718,6 +712,14 @@ def get_db() -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE {column}")
         except sqlite3.OperationalError:
             pass  # already there
+    # A ring group's voicemail became its overflow, any destination (10 December 2026).
+    if conn.execute("SELECT 1 FROM ring_groups WHERE voicemail != '' LIMIT 1").fetchone():
+        conn.execute("UPDATE ring_groups SET overflow = 'vm:' || voicemail, voicemail = '' WHERE voicemail != ''")
+        conn.commit()
+    # Queues were their own thing, 300-399, for a day (9 December 2026): now a ring group's way of ringing.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queues'").fetchone():
+        conn.execute("DROP TABLE queues")
+        conn.commit()
     # Shared lines were taken out (8 December 2026): a key that was one goes.
     if conn.execute("SELECT 1 FROM desk_keys WHERE kind = 'line' LIMIT 1").fetchone():
         conn.execute("DELETE FROM desk_keys WHERE kind = 'line'")
@@ -793,6 +795,9 @@ TENANT_KEYED = {
         PRIMARY KEY (tenant_id, ext))"""),
     "ring_groups": ("number", """(number TEXT NOT NULL, name TEXT NOT NULL, strategy TEXT NOT NULL DEFAULT 'ringall',
         ring_time INTEGER NOT NULL DEFAULT 25, members TEXT NOT NULL DEFAULT '', voicemail TEXT NOT NULL DEFAULT '',
+        overflow TEXT NOT NULL DEFAULT '', queue_order TEXT NOT NULL DEFAULT 'ringall',
+        max_wait INTEGER NOT NULL DEFAULT 300, wrapup INTEGER NOT NULL DEFAULT 5, max_callers INTEGER NOT NULL DEFAULT 0,
+        announce INTEGER NOT NULL DEFAULT 1, away TEXT NOT NULL DEFAULT '',
         tenant_id INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (tenant_id, number))"""),
     "ivr_menus": ("number", """(number TEXT NOT NULL, name TEXT NOT NULL, options TEXT NOT NULL DEFAULT '{}',
         fallback TEXT NOT NULL DEFAULT '', timeout INTEGER NOT NULL DEFAULT 6, retries INTEGER NOT NULL DEFAULT 3,
@@ -929,8 +934,7 @@ def destinations(conn, tenant: Optional[int] = None) -> dict:
             "active": {r["ext"] for r in q("SELECT ext FROM extensions WHERE enabled = 1 AND tenant_id = ?")},
             "groups": {r["number"] for r in q("SELECT number FROM ring_groups WHERE tenant_id = ?")},
             "menus": {r["number"] for r in q("SELECT number FROM ivr_menus WHERE tenant_id = ?")},
-            "hours": {r["number"] for r in q("SELECT number FROM business_hours WHERE tenant_id = ?")},
-            "queues": {r["number"] for r in q("SELECT number FROM queues WHERE tenant_id = ?")}}
+            "hours": {r["number"] for r in q("SELECT number FROM business_hours WHERE tenant_id = ?")}}
 
 
 def target_goto(target: str, d: dict, t: TenantNames = MAIN_NAMES) -> Optional[str]:
@@ -942,7 +946,7 @@ def target_goto(target: str, d: dict, t: TenantNames = MAIN_NAMES) -> Optional[s
         return f"VoiceMail({target[3:]}@{t.vm},u)" if target[3:] in d["active"] else None
     if target in d["active"]:
         return f"Goto({t.call_ext},{target},1)"
-    if target in d["groups"] or target in d.get("queues", ()):  # queues are dialled there too (queues.py)
+    if target in d["groups"]:
         return f"Goto({t.ringgroups},{target},1)"
     if target in d["menus"]:
         return f"Goto({t.ivr(target)},s,1)"
@@ -959,11 +963,11 @@ def check_target(conn, target: str, *, extras: bool = False, schedules: bool = T
     count to stop a loop. itself: a menu may send callers back to itself."""
     target = (target or "").strip()
     d = destinations(conn, tenant)
-    ok = (target in d["exts"] or target in d["groups"] or target in d["queues"] or target in d["menus"]
+    ok = (target in d["exts"] or target in d["groups"] or target in d["menus"]
           or (schedules and target in d["hours"]) or (itself and target == itself)
           or (extras and (target == "hangup" or (target.startswith("vm:") and target[3:] in d["exts"]))))
     if not ok:
-        what = "an extension, ring group, queue or IVR menu" + (" or business hours" if schedules else "")
+        what = "an extension, ring group or IVR menu" + (" or business hours" if schedules else "")
         raise HTTPException(400, f"{target or 'That'} isn't {what}" + (", voicemail box or hang up." if extras else "."))
     return target
 
@@ -1821,7 +1825,9 @@ def _full_context(conn, t: TenantNames) -> List[str]:
 def _ringgroups_context(conn, t: TenantNames) -> List[str]:
     """The tenant's ring groups, and its IVR menus and schedules by number
     (so phones and inbound routes dial them like a group)."""
-    active = destinations(conn, t.id)["active"]
+    import queues
+    d = destinations(conn, t.id)
+    active = d["active"]
     out = ["",
            "; ---- Ring groups (included into from-internal) ----",
            f"[{t.ringgroups}]"]
@@ -1830,10 +1836,15 @@ def _ringgroups_context(conn, t: TenantNames) -> List[str]:
         n, ring = g["number"], g["ring_time"]
         out.append(f"exten => {n},1,NoOp(Ring group {n}: {g['name']})")
         out += REC_EXT_LINES
+        # groups sending unanswered calls on to each other: the loop ends here
+        out += [" same => n,Set(RGHOPS=$[0${RGHOPS} + 1])",
+                f" same => n,GotoIf($[${{RGHOPS}} > {MAX_GROUP_HOPS}]?stop)"]
         # its desk phone keys: the lamp, and **<number> answering its ringing call (inherited by its members' channels)
         out += [f" same => n,Set(__RGMARK={rg_mark(t, n)})", f" same => n,Set(__PICKUPMARK={rg_mark(t, n)})"]
         # Members on do not disturb are left out, at the time of the call.
-        if not members:
+        if g["strategy"] == "queue":
+            out += queues.queue_lines(g, t, active)
+        elif not members:
             out.append(" same => n,NoOp(No active members)")
         elif g["strategy"] == "hunt":
             for i, m in enumerate(members):
@@ -1857,17 +1868,16 @@ def _ringgroups_context(conn, t: TenantNames) -> List[str]:
                     " same => n(nobody),NoOp()"]
         # nobody answered: no longer its call (not on its lamp, not answerable with **<number>)
         out += [" same => n,Set(__RGMARK=)", " same => n,Set(__PICKUPMARK=)"]
-        if g["voicemail"] in active:
-            out.append(f" same => n,VoiceMail({g['voicemail']}@{t.vm},u)")
-        out.append(" same => n,Hangup()")
+        step = target_goto(g["overflow"], d, t) if g["overflow"] else None
+        if step:
+            out.append(f" same => n,{step}")
+        out += [" same => n,Hangup()", " same => n(stop),Hangup()"]
     # IVR menus are dialled like ring groups (phones, inbound routes): same
     # included context, so the static extensions.conf needs no change.
     out += [f"exten => {r['number']},1,Goto({t.ivr(r['number'])},s,1)"
             for r in conn.execute("SELECT number FROM ivr_menus WHERE tenant_id = ? ORDER BY number", (t.id,))]
     out += [f"exten => {r['number']},1,Goto({t.hours(r['number'])},s,1)"
             for r in conn.execute("SELECT number FROM business_hours WHERE tenant_id = ? ORDER BY number", (t.id,))]
-    import queues
-    out += queues.dialplan(conn, t)
     return out
 
 
@@ -1928,7 +1938,7 @@ def build_portal_dialplan(conn) -> str:
         out += [""] + _call_ext_context(t)
     for t in tenants:
         out += [""] + _features_context(t, _group_numbers(conn, t.id),
-                                        bool(__import__("queues").queue_numbers(conn, t.id)))
+                                        bool(__import__("queues").queue_numbers(conn, t.id)))  # *45
     for t in tenants:
         out += [""] + _click_to_call_contexts(t)
     out += [""] + _weblinks_context(conn, notices)
@@ -2571,9 +2581,9 @@ def _used_as_target(conn, number: str) -> Optional[str]:
     for h in conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number", (tid,)):
         if number in (h["open_target"], h["closed_target"]) or f"vm:{number}" in (h["open_target"], h["closed_target"]):
             return f"used in business hours {h['number']} ({h['name']})"
-    for qu in conn.execute("SELECT number, name, overflow FROM queues WHERE tenant_id = ? ORDER BY number", (tid,)):
-        if qu["number"] != number and qu["overflow"] in (number, f"vm:{number}"):
-            return f"where queue {qu['number']} ({qu['name']}) sends callers it can't answer"
+    for g in conn.execute("SELECT number, name, overflow FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,)):
+        if g["number"] != number and g["overflow"] in (number, f"vm:{number}"):
+            return f"where ring group {g['number']} ({g['name']}) sends calls nobody answers"
     return None
 
 
@@ -2776,7 +2786,7 @@ def api_delete_tenant(tenant_id: int, req: TenantDelete):
         logins = [t.login(x["ext"]) for x in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tenant_id,))]
         phones = conn.execute("SELECT mac, rps_id FROM desk_phones WHERE tenant_id = ?", (tenant_id,)).fetchall()
         for table in (*TENANT_TABLES, "sites", "tenant_settings", "apply_pending", "contacts", "directory_extras",
-                      "desk_keys", "queues"):
+                      "desk_keys"):
             conn.execute(f"DELETE FROM {table} WHERE tenant_id = ?", (tenant_id,))
         for p in phones:
             conn.execute("DELETE FROM desk_firmware_attempts WHERE mac = ?", (p["mac"],))
@@ -2890,9 +2900,9 @@ def api_config():
                             "vm_nopin": bool(r["vm_nopin"]),
                             "created_at": r["created_at"], "updated_at": r["updated_at"]}
                            for r in conn.execute("SELECT * FROM extensions WHERE tenant_id = ? ORDER BY ext", (tid,))],
-            "ring_groups": [{"number": r["number"], "name": r["name"], "strategy": r["strategy"],
-                             "ring_time": r["ring_time"], "members": _members(r), "voicemail": r["voicemail"]}
-                            for r in conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,))],
+            "ring_groups": [group_view(r) for r in
+                            conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,))],
+            "queue_orders": __import__("queues").ORDERS,
             "inbound_routes": [dict(r) for r in conn.execute("SELECT * FROM inbound_routes WHERE tenant_id = ? ORDER BY did",
                                                              (tid,))],
             "ivr_menus": [{"number": r["number"], "name": r["name"], "options": menu_options(r),
@@ -2905,8 +2915,6 @@ def api_config():
                                 "open_now": hours_open_now(r)}
                                for r in conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number",
                                                      (tid,))],
-            "queues": [__import__("queues").view(r) for r in
-                       conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (tid,))],
             "tenant": _tenant_json(conn.execute("SELECT * FROM tenants WHERE id = ?", (tid,)).fetchone()),
             "tenants": [_tenant_json(r) for r in conn.execute("SELECT * FROM tenants WHERE status != 'deleted' "
                                                               "ORDER BY id")],
@@ -3328,15 +3336,12 @@ def api_routing():
         groups = conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         menus = conn.execute("SELECT * FROM ivr_menus WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         hours = conn.execute("SELECT * FROM business_hours WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
-        queue_rows = conn.execute("SELECT number, name FROM queues WHERE tenant_id = ? ORDER BY number", (tid,)).fetchall()
         numbers = conn.execute("SELECT did, label, target FROM inbound_routes WHERE tenant_id = ? ORDER BY did",
                                (tid,)).fetchall()
     places = ([{"value": e["ext"], "label": f"{e['ext']} · {e['name']}", "kind": "extension",
                 "enabled": bool(e["enabled"])} for e in exts]
               + [{"value": g["number"], "label": f"{g['number']} · {g['name']}", "kind": "group", "enabled": True}
                  for g in groups]
-              + [{"value": q["number"], "label": f"{q['number']} · {q['name']}", "kind": "queue", "enabled": True}
-                 for q in queue_rows]
               + [{"value": m["number"], "label": f"{m['number']} · {m['name']}", "kind": "menu", "enabled": True}
                  for m in menus]
               + [{"value": h["number"], "label": f"{h['number']} · {h['name']}", "kind": "hours", "enabled": True}
@@ -3345,8 +3350,8 @@ def api_routing():
                   "enabled": bool(e["enabled"])} for e in exts]
               + [{"value": "hangup", "label": "Hang up", "kind": "hangup", "enabled": True}])
     return {
-        "ring_groups": [{"number": r["number"], "name": r["name"], "strategy": r["strategy"],
-                         "ring_time": r["ring_time"], "members": _members(r), "voicemail": r["voicemail"]} for r in groups],
+        "ring_groups": [group_view(r) for r in groups],
+        "queue_orders": __import__("queues").ORDERS, "sign_code": __import__("queues").SIGN_CODE,
         "ivr_menus": [{"number": r["number"], "name": r["name"], "options": menu_options(r), "fallback": r["fallback"],
                        "timeout": r["timeout"], "retries": r["retries"], "direct_dial": bool(r["direct_dial"]),
                        "greeting": os.path.exists(greeting_path(r["number"], t))} for r in menus],
@@ -3729,15 +3734,13 @@ def api_delete_extension(ext: str):
         if used:
             raise HTTPException(409, f"Extension {ext} is {used}. Change that first.")
         for g in conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ?", (tid,)).fetchall():
-            if ext in _members(g):
-                conn.execute("UPDATE ring_groups SET members = ? WHERE number = ? AND tenant_id = ?",
-                             (",".join(m for m in _members(g) if m != ext), g["number"], tid))
+            if ext in _members(g) or ext in g["away"].split(","):
+                conn.execute("UPDATE ring_groups SET members = ?, away = ? WHERE number = ? AND tenant_id = ?",
+                             (",".join(m for m in _members(g) if m != ext),
+                              ",".join(m for m in g["away"].split(",") if m and m != ext), g["number"], tid))
         conn.execute("DELETE FROM extensions WHERE ext = ? AND tenant_id = ?", (ext, tid))
         conn.execute("DELETE FROM desk_keys WHERE ext = ? AND tenant_id = ?", (ext, tid))  # its own; keys others
         # chose for it stay, blank, until the number is back or they change them
-        conn.execute("UPDATE ring_groups SET voicemail = '' WHERE voicemail = ? AND tenant_id = ?", (ext, tid))
-        import queues
-        queues.forget_extension(conn, tid, ext)
         _revoke_setup_links(conn, ext)
         conn.commit()
         _clear_forwarding(tenant_names(conn, tid), ext)
@@ -3747,17 +3750,28 @@ def api_delete_extension(ext: str):
 class RingGroupRequest(BaseModel):
     number: Optional[str] = None  # next free number if omitted (create only)
     name: str
-    strategy: str = "ringall"
-    ring_time: int = 25
+    strategy: str = "ringall"  # all at once, hunt (one after another) or queue (callers wait in line: queues.py)
+    ring_time: int = 25  # a queue's: each try
     members: List[str] = []
-    voicemail: str = ""  # mailbox (extension) for unanswered calls, or none
+    overflow: str = ""  # where calls nobody answers go (any destination), or hang up
+    # a queue's own (strategy queue); kept, unused, otherwise
+    queue_order: str = "ringall"
+    max_wait: int = 300
+    wrapup: int = 5
+    max_callers: int = 0
+    announce: bool = True
 
 
-def _clean_group(conn, req: RingGroupRequest) -> dict:
-    if req.strategy not in ("ringall", "hunt"):
-        raise HTTPException(400, "Strategy must be 'ringall' or 'hunt'.")
+GROUP_STRATEGIES = ("ringall", "hunt", "queue")
+
+
+def _clean_group(conn, req: RingGroupRequest, number: str = "") -> dict:
+    import queues
+    if req.strategy not in GROUP_STRATEGIES:
+        raise HTTPException(400, "Strategy must be 'ringall', 'hunt' or 'queue'.")
     if not 5 <= req.ring_time <= 120:
         raise HTTPException(400, "Ring time must be 5-120 seconds.")
+    queue = queues.clean(req)
     exts = {r["ext"] for r in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (current_tenant(),))}
     members = list(dict.fromkeys(m.strip() for m in req.members if m.strip()))
     bad = [m for m in members if m not in exts]
@@ -3765,11 +3779,30 @@ def _clean_group(conn, req: RingGroupRequest) -> dict:
         raise HTTPException(400, f"Not existing extensions: {', '.join(bad)}")
     if not members:
         raise HTTPException(400, "Add at least one extension to the group.")
-    voicemail = req.voicemail.strip()
-    if voicemail and voicemail not in exts:
-        raise HTTPException(400, f"Voicemail box {voicemail} isn't an existing extension.")
-    return {"name": _clean_name(req.name), "strategy": req.strategy,
-            "ring_time": req.ring_time, "members": ",".join(members), "voicemail": voicemail}
+    overflow = req.overflow.strip()
+    if overflow:
+        if number and overflow == number:
+            raise HTTPException(400, "A ring group can't send its unanswered calls to itself.")
+        check_target(conn, overflow, extras=True)
+    return {"name": _clean_name(req.name), "strategy": req.strategy, "ring_time": req.ring_time,
+            "members": ",".join(members), "overflow": overflow, **queue}
+
+
+GROUP_COLUMNS = ("name", "strategy", "ring_time", "members", "overflow", "queue_order", "max_wait", "wrapup",
+                 "max_callers", "announce")
+
+
+def group_view(r) -> dict:
+    import queues
+    return {"number": r["number"], "name": r["name"], "strategy": r["strategy"], "ring_time": r["ring_time"],
+            "members": _members(r), "overflow": r["overflow"], "queue_order": r["queue_order"],
+            "max_wait": r["max_wait"], "wrapup": r["wrapup"], "max_callers": r["max_callers"],
+            "announce": bool(r["announce"]), "signed_in": queues.signed_in(r)}
+
+
+def _group_said(g: dict) -> str:
+    how = f"queue ({g['queue_order']}, wait {g['max_wait']}s)" if g["strategy"] == "queue" else g["strategy"]
+    return f"{how} {g['members']}, then {g['overflow'] or 'hang up'}"
 
 
 @router.post("/ringgroups")
@@ -3787,27 +3820,28 @@ def api_create_group(req: RingGroupRequest):
             if not free:
                 raise HTTPException(409, "No free ring group numbers left.")
             number = free[0]
-        conn.execute("INSERT INTO ring_groups (number, name, strategy, ring_time, members, voicemail, tenant_id) "
-                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (number, g["name"], g["strategy"], g["ring_time"], g["members"], g["voicemail"], tid))
+        conn.execute(f"INSERT INTO ring_groups (number, tenant_id, {', '.join(GROUP_COLUMNS)}) "
+                     f"VALUES (?, ?, {', '.join('?' * len(GROUP_COLUMNS))})",
+                     (number, tid, *[g[c] for c in GROUP_COLUMNS]))
         conn.commit()
-        result = apply_config(conn, f"Created ring group {number} ({g['name']}): {g['strategy']} {g['members']}, "
-                                    f"voicemail={g['voicemail'] or 'none'}")
+        result = apply_config(conn, f"Created ring group {number} ({g['name']}): {_group_said(g)}")
     return {"number": number, **result}
 
 
 @router.put("/ringgroups/{number}")
 def api_update_group(number: str, req: RingGroupRequest):
+    tid = current_tenant()
     with _lock, get_db() as conn:
-        g = _clean_group(conn, req)
-        if conn.execute("UPDATE ring_groups SET name = ?, strategy = ?, ring_time = ?, members = ?, voicemail = ? "
-                        "WHERE number = ? AND tenant_id = ?",
-                        (g["name"], g["strategy"], g["ring_time"], g["members"], g["voicemail"], number,
-                         current_tenant())).rowcount == 0:
+        g = _clean_group(conn, req, number)
+        row = conn.execute("SELECT away FROM ring_groups WHERE number = ? AND tenant_id = ?", (number, tid)).fetchone()
+        if not row:
             raise HTTPException(404, "Ring group not found.")
+        # someone taken off the group isn't kept as signed out of it
+        away = ",".join(m for m in row["away"].split(",") if m and m in g["members"].split(","))
+        conn.execute(f"UPDATE ring_groups SET {', '.join(f'{c} = ?' for c in GROUP_COLUMNS)}, away = ? "
+                     "WHERE number = ? AND tenant_id = ?", (*[g[c] for c in GROUP_COLUMNS], away, number, tid))
         conn.commit()
-        return apply_config(conn, f"Updated ring group {number}: {g['strategy']} {g['members']}, "
-                                  f"voicemail={g['voicemail'] or 'none'}")
+        return apply_config(conn, f"Updated ring group {number}: {_group_said(g)}")
 
 
 @router.delete("/ringgroups/{number}")

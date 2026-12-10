@@ -1,13 +1,15 @@
-"""Call queues: callers wait in line, hearing music and their place, for the
-queue's members who are signed in; after the queue's longest wait, or with
-nobody signed in or connected, they go to its overflow (voicemail, a ring
-group, a menu, ...).
+"""Ring groups that queue: a ring group's third way of ringing (strategy
+'queue'). Callers wait in line, hearing music and their place, for the
+group's members who are signed in; after the longest wait, or with nobody
+signed in or connected, or with the queue full, they go where the group
+sends calls nobody answers (its overflow, like any ring group's).
 
-Asterisk's app_queue does the waiting. Each queue is a section of
+Asterisk's app_queue does the waiting. Each such group is a section of
 queues_portal.conf (generated here, included at the end of
 /etc/asterisk/queues.conf), named q<tenant code>-<number> so tenants never
 meet. Its members are only those signed in: signing in or out changes the
-database, and the file follows. gwphones is the one record of who's in.
+database (ring_groups.away), and the file follows. gwphones is the one
+record of who's in. Ordinary ring groups ring every member, as always.
 
 A member is rung through Local/<login>@queue-member: every device of the
 extension (desk phone and apps, by its ring mode, [sub-ring-ext]), and
@@ -17,31 +19,29 @@ to a mailbox. A member on do not disturb is busy; one on a call is skipped
 (ringinuse = no, by the state of PJSIP/<login>).
 
 Staff sign in and out from the portal, or by dialling *45 (all their
-queues) or *45<queue> (that one): Asterisk asks gwphones (/pbx-queue/toggle,
+queues) or *45<group> (that one): Asterisk asks gwphones (/pbx-queue/toggle,
 from this machine only, with the LCR token).
 """
 import hmac
 import re
-from typing import List, Optional
+from typing import List
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 import pbx
-from pbx import (DND_FAMILY, REC_EXT_LINES, TenantNames, _clean_name, _in_range, _lock, apply_config, asterisk_cli,
-                 changes_log, current_tenant, destinations, get_db, target_goto, tenant_names)
+from pbx import (DND_FAMILY, GROUP_MIN, TenantNames, _lock, apply_config, asterisk_cli, current_tenant, get_db)
 
-QUEUE_MIN, QUEUE_MAX = 300, 399  # 3XX: clear of extensions (2XX, 2000-8999), hours, menus, groups, park
 MEMBER_CONTEXT = "queue-member"
-SIGN_CODE = "*45"  # *45: sign in or out of all your queues; *45<queue>: that one
+SIGN_CODE = "*45"  # *45: sign in or out of all your queues; *45<group>: that one
 TOGGLE_URL = pbx.LCR_URL.rsplit("/lcr/", 1)[0] + "/pbx-queue/toggle"
-STRATEGIES = {"ringall": "Ring everyone signed in",
-              "leastrecent": "Whoever has waited longest since their last call",
-              "fewestcalls": "Whoever has taken fewest calls",
-              "rrmemory": "Each in turn",
-              "linear": "In the order listed"}
-MAX_HOPS = 5  # queues overflowing into queues: a loop ends here
+# who rings first (app_queue's strategy)
+ORDERS = {"ringall": "Everyone signed in at once",
+          "leastrecent": "Whoever has gone longest since their last call",
+          "fewestcalls": "Whoever has taken fewest calls",
+          "rrmemory": "Each in turn",
+          "linear": "In the order ticked"}
 ANNOUNCE_EVERY = 45  # seconds between "you are caller number 2"
 
 router = APIRouter(prefix="/api/pbx")
@@ -65,37 +65,56 @@ def signed_in(row) -> List[str]:
     return [m for m in members(row) if m not in away]
 
 
+def _queues(conn, tenant: int):
+    return conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? AND strategy = 'queue' ORDER BY number",
+                        (tenant,)).fetchall()
+
+
 def queue_numbers(conn, tenant: int) -> List[str]:
-    return [r["number"] for r in conn.execute("SELECT number FROM queues WHERE tenant_id = ? ORDER BY number",
-                                              (tenant,))]
+    return [r["number"] for r in _queues(conn, tenant)]
+
+
+# -- checking a ring group's queue settings -------------------------------------------------------
+
+def clean(req) -> dict:
+    """A RingGroupRequest's queue settings, checked (kept even while the group doesn't queue)."""
+    if req.queue_order not in ORDERS:
+        raise HTTPException(400, "Choose who rings first.")
+    for value, low, high, what in ((req.max_wait, 30, 3600, "The longest wait is 30 seconds to an hour."),
+                                   (req.wrapup, 0, 600, "The break after a call is 0 to 600 seconds."),
+                                   (req.max_callers, 0, 100, "At most 100 callers waiting (0: no limit).")):
+        if not low <= value <= high:
+            raise HTTPException(400, what)
+    return {"queue_order": req.queue_order, "max_wait": req.max_wait, "wrapup": req.wrapup,
+            "max_callers": req.max_callers, "announce": int(req.announce)}
 
 
 # -- Asterisk ---------------------------------------------------------------------------------
 
 def build_queues_conf(conn) -> str:
-    """Every tenant's queues, with the members signed in who are switched on."""
-    out = ["; Generated by the admin dashboard (Phone System tab, Queues).",
+    """Every tenant's queueing ring groups, with the members signed in who are switched on."""
+    out = ["; Generated by the admin dashboard (Phone System tab, ring groups that queue).",
            "; Do not edit by hand: changes here are overwritten on the next save.",
            "; Included at the end of /etc/asterisk/queues.conf: #include portal/queues_portal.conf"]
     for t in pbx.all_tenant_names(conn):
-        active = destinations(conn, t.id)["active"]
-        for q in conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (t.id,)):
-            out += ["", f"[{queue_name(t, q['number'])}]",
-                    f"strategy = {q['strategy'] if q['strategy'] in STRATEGIES else 'ringall'}",
-                    f"timeout = {q['ring_time']}",  # how long each try rings a member
+        active = pbx.destinations(conn, t.id)["active"]
+        for g in _queues(conn, t.id):
+            out += ["", f"[{queue_name(t, g['number'])}]",
+                    f"strategy = {g['queue_order'] if g['queue_order'] in ORDERS else 'ringall'}",
+                    f"timeout = {g['ring_time']}",  # how long each try rings a member
                     "retry = 2",
-                    f"wrapuptime = {q['wrapup']}",
-                    f"maxlen = {q['max_callers']}",
+                    f"wrapuptime = {g['wrapup']}",
+                    f"maxlen = {g['max_callers']}",
                     "ringinuse = no",  # someone on a call isn't rung (state of PJSIP/<login>)
                     "autofill = yes",
-                    # nobody connected (every member's phones offline): straight to the overflow
+                    # nobody connected (every member's phones offline): straight on
                     "joinempty = unavailable,invalid,unknown",
                     "leavewhenempty = unavailable,invalid,unknown",
-                    f"announce-position = {'yes' if q['announce'] else 'no'}",
-                    f"announce-frequency = {ANNOUNCE_EVERY if q['announce'] else 0}",
+                    f"announce-position = {'yes' if g['announce'] else 'no'}",
+                    f"announce-frequency = {ANNOUNCE_EVERY if g['announce'] else 0}",
                     "announce-holdtime = no",
                     "musicclass = default"]
-            for m in signed_in(q):
+            for m in signed_in(g):
                 if m in active:
                     login = t.login(m)
                     out.append(f"member => Local/{login}@{MEMBER_CONTEXT}/n,0,{m},PJSIP/{login}")
@@ -104,46 +123,30 @@ def build_queues_conf(conn) -> str:
 
 def member_context() -> List[str]:
     """How a queue rings a member: their devices, by their ring mode, and nothing else (no voicemail, no forward,
-    no answering here). On do not disturb: busy."""
-    return ["; ---- Queues: ringing a member (Local/<login>@queue-member): their phones only ----",
+    no answering here). On do not disturb: busy. Its group's lamp and **<group> pickup (RGMARK, inherited)."""
+    return ["; ---- Ring groups that queue: ringing a member (Local/<login>@queue-member): their phones only ----",
             f"[{MEMBER_CONTEXT}]",
             f'exten => _X.,1,GotoIf($["${{DB({DND_FAMILY}/${{EXTEN}})}}" = "1"]?busy)',
             # (no LOCAL() here: this isn't inside a Gosub. An empty ring mode is "all".)
             # the queue's own timeout ends the ringing: 600 is only a ceiling
-            " same => n,Gosub(sub-ring-ext,s,1(${EXTEN},600,${RINGMODE_${EXTEN}},rec))",
+            ' same => n,Gosub(sub-ring-ext,s,1(${EXTEN},600,${RINGMODE_${EXTEN}},rec,${IF($["${RGMARK}" = ""]?:rg)}))',
             " same => n,Hangup()",
             " same => n(busy),Busy(2)",
             " same => n,Hangup()"]
 
 
-def dialplan(conn, t: TenantNames) -> List[str]:
-    """Each queue's number, in the tenant's ring groups context (so phones, numbers, menus and links reach it)."""
-    d = destinations(conn, t.id)
-    out = []
-    for q in conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (t.id,)):
-        n = q["number"]
-        name = queue_name(t, n)
-        out.append(f"exten => {n},1,NoOp(Queue {n}: {q['name']})")
-        out += REC_EXT_LINES
-        out += [" same => n,Set(QHOPS=$[0${QHOPS} + 1])",
-                f' same => n,GotoIf($[${{QHOPS}} > {MAX_HOPS}]?stop)']
-        if any(m in d["active"] for m in signed_in(q)):
-            # t: the member may transfer the caller on; returns only when the caller wasn't answered
-            out.append(" same => n,Answer()")  # music and "you are caller number 2" need the call answered
-            out.append(f" same => n,Queue({name},t,,,{q['max_wait']})")
-        else:
-            out.append(" same => n,NoOp(Nobody signed in)")
-        out.append(f" same => n(over),NoOp(Queue {n} overflow: ${{QUEUESTATUS}})")
-        step = target_goto(q["overflow"], d, t) if q["overflow"] else None
-        if step:
-            out.append(f" same => n,{step}")
-        out.append(" same => n,Hangup()")
-        out.append(" same => n(stop),Hangup()")  # queues overflowing into each other: the loop ends here
-    return out
+def queue_lines(g, t: TenantNames, active) -> List[str]:
+    """A queueing ring group's call, in its extension (pbx._ringgroups_context): returns when nobody took it."""
+    if not any(m in active for m in signed_in(g)):
+        return [" same => n,NoOp(Nobody signed in)"]
+    return [" same => n,Answer()",  # music and "you are caller number 2" need the call answered
+            # t: the member may transfer the caller on
+            f" same => n,Queue({queue_name(t, g['number'])},t,,,{g['max_wait']})",
+            " same => n,NoOp(Not answered from the queue: ${QUEUESTATUS})"]
 
 
 def feature_lines(t: TenantNames) -> List[str]:
-    """*45 and *45<queue>, dialled from an extension (PBX_EXT, never the caller ID): asks gwphones to sign the
+    """*45 and *45<group>, dialled from an extension (PBX_EXT, never the caller ID): asks gwphones to sign the
     extension in or out, then says which."""
     body = [" same => n,Set(ME=${PBX_EXT})",
             f' same => n,GotoIf($[${{REGEX("^{t.ext_regex}$" ${{ME}})}}]?:bad)',
@@ -159,8 +162,9 @@ def feature_lines(t: TenantNames) -> List[str]:
             " same => n,Hangup()",
             " same => n(out),Playback(agent-loggedoff)",
             " same => n,Hangup()"]
+    group_pattern = f"_{SIGN_CODE}{str(GROUP_MIN)[0]}XX"  # *456XX
     return ([f"exten => {SIGN_CODE},1,Answer()", " same => n,Set(Q=)"] + body
-            + [f"exten => _{SIGN_CODE}3XX,1,Answer()", f" same => n,Set(Q=${{EXTEN:{len(SIGN_CODE)}}})"] + body)
+            + [f"exten => {group_pattern},1,Answer()", f" same => n,Set(Q=${{EXTEN:{len(SIGN_CODE)}}})"] + body)
 
 
 def reload_queues(content: str) -> List[str]:
@@ -172,129 +176,10 @@ def reload_queues(content: str) -> List[str]:
     first = re.search(r"^\[(q\d+-\d+)\]", content, re.M)
     if first:
         shown = asterisk_cli(f"queue show {first.group(1)}") or ""
-        if "No such queue" in shown:
-            return ["Queues aren't loaded: add #include portal/queues_portal.conf to the end of "
-                    "/etc/asterisk/queues.conf (README, \"Call queues\")."]
+        if "No such queue" in shown or "No queues" in shown:
+            return ["Ring groups that queue aren't loaded: add #include portal/queues_portal.conf to the end of "
+                    "/etc/asterisk/queues.conf (README, \"Ring groups that queue\")."]
     return []
-
-
-# -- the console and the portal's admins ---------------------------------------------------------
-
-class QueueRequest(BaseModel):
-    number: Optional[str] = None  # next free number if omitted (create only)
-    name: str
-    strategy: str = "ringall"
-    ring_time: int = 20
-    max_wait: int = 300
-    overflow: str = ""
-    members: List[str] = []
-    wrapup: int = 5
-    max_callers: int = 0
-    announce: bool = True
-
-
-def view(row) -> dict:
-    return {"number": row["number"], "name": row["name"], "strategy": row["strategy"], "ring_time": row["ring_time"],
-            "max_wait": row["max_wait"], "overflow": row["overflow"], "members": members(row),
-            "signed_in": signed_in(row), "wrapup": row["wrapup"], "max_callers": row["max_callers"],
-            "announce": bool(row["announce"])}
-
-
-def _clean(conn, req: QueueRequest, number: str = "") -> dict:
-    tid = current_tenant()
-    if req.strategy not in STRATEGIES:
-        raise HTTPException(400, "Choose how calls are shared out.")
-    for value, low, high, what in ((req.ring_time, 5, 120, "Each try rings for 5 to 120 seconds."),
-                                   (req.max_wait, 30, 3600, "The longest wait is 30 seconds to an hour."),
-                                   (req.wrapup, 0, 600, "Time between calls is 0 to 600 seconds."),
-                                   (req.max_callers, 0, 100, "At most 100 callers waiting (0: no limit).")):
-        if not low <= value <= high:
-            raise HTTPException(400, what)
-    exts = {r["ext"] for r in conn.execute("SELECT ext FROM extensions WHERE tenant_id = ?", (tid,))}
-    picked = list(dict.fromkeys(m.strip() for m in req.members if m.strip()))
-    bad = [m for m in picked if m not in exts]
-    if bad:
-        raise HTTPException(400, f"Not existing extensions: {', '.join(bad[:5])}")
-    if not picked:
-        raise HTTPException(400, "Add at least one extension to the queue.")
-    overflow = req.overflow.strip()
-    if overflow:
-        pbx.check_target(conn, overflow, extras=True, itself="")
-        if overflow == number:
-            raise HTTPException(400, "A queue can't overflow into itself.")
-    return {"name": _clean_name(req.name), "strategy": req.strategy, "ring_time": req.ring_time,
-            "max_wait": req.max_wait, "overflow": overflow, "members": ",".join(picked), "wrapup": req.wrapup,
-            "max_callers": req.max_callers, "announce": int(req.announce)}
-
-
-def _taken(conn, tid: int) -> set:
-    """Numbers a new queue can't have: any of the tenant's queues, and anything else in 3XX (an extension)."""
-    d = destinations(conn, tid)
-    return set(d["queues"]) | set(d["exts"]) | set(d["groups"]) | set(d["menus"]) | set(d["hours"])
-
-
-@router.get("/queues")
-def api_queues():
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (current_tenant(),)).fetchall()
-    return {"queues": [view(r) for r in rows], "strategies": STRATEGIES,
-            "limits": {"queue_min": QUEUE_MIN, "queue_max": QUEUE_MAX}, "sign_code": SIGN_CODE}
-
-
-@router.post("/queues")
-def api_create_queue(req: QueueRequest):
-    tid = current_tenant()
-    with _lock, get_db() as conn:
-        q = _clean(conn, req)
-        taken = _taken(conn, tid)
-        if req.number:
-            number = _in_range(req.number, QUEUE_MIN, QUEUE_MAX, "Queue number")
-            if number in taken:
-                raise HTTPException(409, f"{number} is already in use.")
-        else:
-            free = [str(n) for n in range(QUEUE_MIN, QUEUE_MAX + 1) if str(n) not in taken]
-            if not free:
-                raise HTTPException(409, "No free queue numbers left.")
-            number = free[0]
-        conn.execute("INSERT INTO queues (tenant_id, number, name, strategy, ring_time, max_wait, overflow, members, "
-                     "wrapup, max_callers, announce) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                     (tid, number, q["name"], q["strategy"], q["ring_time"], q["max_wait"], q["overflow"],
-                      q["members"], q["wrapup"], q["max_callers"], q["announce"]))
-        conn.commit()
-        result = apply_config(conn, f"Created queue {number} ({q['name']}): {q['strategy']} {q['members']}, "
-                                    f"overflow={q['overflow'] or 'hang up'}")
-    return {"number": number, **result}
-
-
-@router.put("/queues/{number}")
-def api_update_queue(number: str, req: QueueRequest):
-    tid = current_tenant()
-    with _lock, get_db() as conn:
-        q = _clean(conn, req, number)
-        row = conn.execute("SELECT away FROM queues WHERE number = ? AND tenant_id = ?", (number, tid)).fetchone()
-        if not row:
-            raise HTTPException(404, "Queue not found.")
-        # someone taken off the queue isn't kept as signed out of it
-        away = ",".join(m for m in _list(row["away"]) if m in q["members"].split(","))
-        conn.execute("UPDATE queues SET name = ?, strategy = ?, ring_time = ?, max_wait = ?, overflow = ?, members = ?, "
-                     "away = ?, wrapup = ?, max_callers = ?, announce = ? WHERE number = ? AND tenant_id = ?",
-                     (q["name"], q["strategy"], q["ring_time"], q["max_wait"], q["overflow"], q["members"], away,
-                      q["wrapup"], q["max_callers"], q["announce"], number, tid))
-        conn.commit()
-        return apply_config(conn, f"Updated queue {number}: {q['strategy']} {q['members']}, "
-                                  f"overflow={q['overflow'] or 'hang up'}")
-
-
-@router.delete("/queues/{number}")
-def api_delete_queue(number: str):
-    with _lock, get_db() as conn:
-        used = pbx._used_as_target(conn, number)
-        if used:
-            raise HTTPException(409, f"Queue {number} is {used}. Change that first.")
-        if conn.execute("DELETE FROM queues WHERE number = ? AND tenant_id = ?", (number, current_tenant())).rowcount == 0:
-            raise HTTPException(404, "Queue not found.")
-        conn.commit()
-        return apply_config(conn, f"Deleted queue {number}")
 
 
 # -- signing in and out -----------------------------------------------------------------------
@@ -304,20 +189,20 @@ class SignedIn(BaseModel):
 
 
 def set_signed_in(conn, tid: int, number: str, ext: str, on: bool) -> bool:
-    """Signs ext in to (or out of) queue number. False if it isn't a member."""
-    row = conn.execute("SELECT members, away FROM queues WHERE number = ? AND tenant_id = ?", (number, tid)).fetchone()
+    """Signs ext in to (or out of) the queueing group number. False if it isn't a member of one."""
+    row = conn.execute("SELECT members, away FROM ring_groups WHERE number = ? AND tenant_id = ? AND strategy = 'queue'",
+                       (number, tid)).fetchone()
     if not row or ext not in members(row):
         return False
     away = [m for m in _list(row["away"]) if m != ext] + ([] if on else [ext])
-    conn.execute("UPDATE queues SET away = ? WHERE number = ? AND tenant_id = ?", (",".join(away), number, tid))
+    conn.execute("UPDATE ring_groups SET away = ? WHERE number = ? AND tenant_id = ?", (",".join(away), number, tid))
     return True
 
 
 def mine(conn, tid: int, ext: str) -> List[dict]:
-    """The queues ext is a member of, and whether it's signed in to each."""
+    """The queueing ring groups ext is a member of, and whether it's signed in to each."""
     return [{"number": r["number"], "name": r["name"], "signed_in": ext in signed_in(r)}
-            for r in conn.execute("SELECT * FROM queues WHERE tenant_id = ? ORDER BY number", (tid,))
-            if ext in members(r)]
+            for r in _queues(conn, tid) if ext in members(r)]
 
 
 @router.get("/queues/agent/{ext}")
@@ -331,15 +216,15 @@ def api_sign(number: str, ext: str, req: SignedIn):
     tid = current_tenant()
     with _lock, get_db() as conn:
         if not set_signed_in(conn, tid, number, ext, req.signed_in):
-            raise HTTPException(404, f"{ext} isn't a member of queue {number}.")
+            raise HTTPException(404, f"{ext} isn't a member of a ring group {number} that queues.")
         conn.commit()
-        result = apply_config(conn, f"{ext} signed {'in to' if req.signed_in else 'out of'} queue {number}")
+        result = apply_config(conn, f"{ext} signed {'in to' if req.signed_in else 'out of'} ring group {number}")
         return {**result, "queues": mine(conn, tid, ext)}
 
 
 @public_router.get("/toggle", response_class=PlainTextResponse)
 def toggle(request: Request, tenant: str = "", ext: str = "", queue: str = ""):
-    """Asked by Asterisk only (*45, *45<queue>): from this machine, not through nginx, with the LCR token. IN or
+    """Asked by Asterisk only (*45, *45<group>): from this machine, not through nginx, with the LCR token. IN or
     OUT for what the extension is now; NONE if it isn't in that queue (or any)."""
     host = request.client.host if request.client else ""
     if host not in ("127.0.0.1", "::1") or request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for"):
@@ -362,17 +247,8 @@ def toggle(request: Request, tenant: str = "", ext: str = "", queue: str = ""):
         conn.commit()
         token_ctx = pbx._current_tenant.set(tid)
         try:
-            apply_config(conn, f"{ext} (tenant {tenant}) signed {'in to' if on else 'out of'} queue"
+            apply_config(conn, f"{ext} (tenant {tenant}) signed {'in to' if on else 'out of'} ring group"
                                f"{'' if queue else 's'} {', '.join(q['number'] for q in theirs)} by phone")
         finally:
             pbx._current_tenant.reset(token_ctx)
     return PlainTextResponse("IN" if on else "OUT")
-
-
-def forget_extension(conn, tid: int, ext: str):
-    """An extension deleted: out of every queue (its overflow, if it was one, is refused before this)."""
-    for q in conn.execute("SELECT * FROM queues WHERE tenant_id = ?", (tid,)).fetchall():
-        if ext in members(q) or ext in _list(q["away"]):
-            conn.execute("UPDATE queues SET members = ?, away = ? WHERE number = ? AND tenant_id = ?",
-                         (",".join(m for m in members(q) if m != ext),
-                          ",".join(m for m in _list(q["away"]) if m != ext), q["number"], tid))

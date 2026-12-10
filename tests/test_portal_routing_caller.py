@@ -59,7 +59,7 @@ def test_routing_list_is_the_tenants(routing):
     ("/api/pbx/hours", {"name": "Bad", "week": {"mon": [["09:00", "17:00"]]}, "open_target": "201",
                         "closed_target": "vm:203"}),
     ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201", "203"]}),
-    ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201"], "voicemail": "203"}),
+    ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201"], "overflow": "203"}),
 ])
 def test_other_tenants_destinations_refused(routing, path, body):
     main, pbx, op, portal, acme = routing

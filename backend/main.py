@@ -105,11 +105,7 @@ PORTAL_ROUTES = {
     ("GET", "/api/pbx/ivr/{number}/greeting"),
     ("PUT", "/api/pbx/ivr/{number}/greeting"),
     ("DELETE", "/api/pbx/ivr/{number}/greeting"),
-    # Call queues (queues.py): admins; staff sign themselves in and out (the portal checks it's their extension).
-    ("GET", "/api/pbx/queues"),
-    ("POST", "/api/pbx/queues"),
-    ("PUT", "/api/pbx/queues/{number}"),
-    ("DELETE", "/api/pbx/queues/{number}"),
+    # Ring groups that queue (queues.py): staff sign themselves in and out (the portal checks it's their extension).
     ("GET", "/api/pbx/queues/agent/{ext}"),
     ("PUT", "/api/pbx/queues/{number}/agent/{ext}"),
     ("POST", "/api/pbx/hours"),
@@ -330,7 +326,7 @@ from pbx import router as pbx_router, public_router as pbx_public_router  # noqa
 app.include_router(pbx_router)
 app.include_router(pbx_public_router)
 
-# Call queues: /api/pbx/queues, and /pbx-queue/toggle for Asterisk's own *45 (this machine only).
+# Ring groups that queue: signing in and out, and /pbx-queue/toggle for Asterisk's own *45 (this machine only).
 from queues import router as queues_router, public_router as queues_public_router  # noqa: E402
 
 app.include_router(queues_router)

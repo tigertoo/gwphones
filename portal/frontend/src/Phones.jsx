@@ -313,7 +313,7 @@ function Ringing({ ext, onChange }) {
   );
 }
 
-// Call queues this extension takes calls for: signed in or out of each. Shown only if it's in one.
+// Ring groups that queue, which this extension takes calls for: signed in or out of each. Shown only if it's in one.
 function QueueSignIn({ ext }) {
   const [data, setData] = useState(null);
   const a = useAction();

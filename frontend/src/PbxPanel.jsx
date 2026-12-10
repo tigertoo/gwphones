@@ -2,9 +2,8 @@ import React, { useEffect, useState, useCallback } from "react";
 import BillingPanel from "./BillingPanel";
 import TenantsSection from "./TenantsSection";
 import { chooseTenant, forgetTenant, setShownTenant, tenantHeaders } from "./pbxTenant";
-import IvrSection from "./IvrSection";
+import IvrSection, { TargetSelect, describeTarget } from "./IvrSection";
 import HoursSection from "./HoursSection";
-import QueuesSection from "./QueuesSection";
 import RecordingsSection from "./RecordingsSection";
 import SaveToast, { busyText } from "./SaveToast";
 
@@ -20,7 +19,6 @@ const SECTIONS = [
   { key: "desk", label: "Desk Phones" },
   { key: "trunks", label: "Trunks & Outbound" },
   { key: "inbound", label: "Inbound & Ring Groups" },
-  { key: "queues", label: "Queues" },
   { key: "ivr", label: "IVR Menus" },
   { key: "hours", label: "Business Hours" },
   { key: "recordings", label: "Recordings" },
@@ -134,7 +132,10 @@ export default function PbxPanel({ apiBase, callNumber }) {
         return null;
       }
       const applied = data.ok !== false;
-      const outcome = { ok: applied, text: applied ? successText || "Saved and applied." : (data.messages || []).join(" ") };
+      // applied, but with something to say (a reload that didn't take, a missing include): shown, not dropped
+      const notes = (data.messages || []).filter((m) => m !== "Saved and applied.");
+      const outcome = { ok: applied, text: applied ? [successText || "Saved and applied.", ...notes].join(" ")
+        : (data.messages || []).join(" ") };
       setResult(outcome);
       setToast(outcome);
       await loadConfig();
@@ -202,7 +203,6 @@ export default function PbxPanel({ apiBase, callNumber }) {
       {section === "desk" && <DeskPhonesSection {...props} />}
       {section === "trunks" && <TrunksSection {...props} />}
       {section === "inbound" && <InboundSection {...props} />}
-      {section === "queues" && <QueuesSection {...props} />}
       {section === "ivr" && <IvrSection {...props} />}
       {section === "hours" && <HoursSection {...props} />}
       {section === "recordings" && <RecordingsSection {...props} />}
@@ -1552,7 +1552,6 @@ function CallLinksSection({ config, send, busy, apiBase }) {
   const targets = [
     ...config.extensions.filter((e) => e.enabled).map((e) => ({ value: e.ext, label: `Extension ${e.ext} ${e.name}` })),
     ...config.ring_groups.map((g) => ({ value: g.number, label: `Ring group ${g.number} ${g.name}` })),
-    ...(config.queues || []).map((q) => ({ value: q.number, label: `Queue ${q.number} ${q.name}` })),
     ...config.ivr_menus.map((m) => ({ value: m.number, label: `IVR menu ${m.number} ${m.name}` })),
     ...config.business_hours.map((h) => ({ value: h.number, label: `Business hours ${h.number} ${h.name}` })),
   ];
@@ -1990,11 +1989,6 @@ function DestinationSelect({ config, value, onChange }) {
       <optgroup label="Ring groups">
         {config.ring_groups.map((g) => <option key={g.number} value={g.number}>{g.number} · {g.name}</option>)}
       </optgroup>
-      {(config.queues || []).length > 0 && (
-        <optgroup label="Queues">
-          {config.queues.map((q) => <option key={q.number} value={q.number}>{q.number} · {q.name}</option>)}
-        </optgroup>
-      )}
       <optgroup label="Extensions">
         {config.extensions.map((e) => (
           <option key={e.ext} value={e.ext}>{e.ext} · {e.name}{e.enabled ? "" : " (disabled)"}</option>
@@ -2010,20 +2004,22 @@ function DestinationSelect({ config, value, onChange }) {
   );
 }
 
-const EMPTY_GROUP = { number: "", name: "", strategy: "ringall", ring_time: 25, members: [], voicemail: "" };
+const EMPTY_GROUP = { number: "", name: "", strategy: "ringall", ring_time: 25, members: [], overflow: "",
+  queue_order: "ringall", max_wait: 300, wrapup: 5, max_callers: 0, announce: true, signed_in: [] };
+const GROUP_HOW = { ringall: "Ring all", hunt: "Hunt", queue: "Queue" };
 
 function InboundSection({ config, send, busy }) {
   const [route, setRoute] = useState({ did: "", label: "", target: config.settings.inbound_default });
   const [group, setGroup] = useState(null); // null | { ...fields, isNew }
   const nameOf = (n) =>
     config.ring_groups.find((g) => g.number === n)?.name || config.extensions.find((e) => e.ext === n)?.name ||
-    config.ivr_menus.find((m) => m.number === n)?.name || config.business_hours.find((h) => h.number === n)?.name ||
-    (config.queues || []).find((q) => q.number === n)?.name || "?";
+    config.ivr_menus.find((m) => m.number === n)?.name || config.business_hours.find((h) => h.number === n)?.name || "?";
   const extName = (n) => config.extensions.find((e) => e.ext === n);
 
   const saveGroup = async () => {
     const body = { name: group.name, strategy: group.strategy, ring_time: Number(group.ring_time), members: group.members,
-      voicemail: group.voicemail || "" };
+      overflow: group.overflow || "", queue_order: group.queue_order, max_wait: Number(group.max_wait),
+      wrapup: Number(group.wrapup), max_callers: Number(group.max_callers), announce: group.announce };
     const ok = group.isNew
       ? await send("POST", "/ringgroups", { ...body, number: group.number.trim() || null }, "Ring group created.")
       : await send("PUT", `/ringgroups/${group.number}`, body, "Ring group saved.");
@@ -2085,8 +2081,10 @@ function InboundSection({ config, send, busy }) {
       <section className="panel pbx-gap">
         <h2>Ring groups</h2>
         <p className="pbx-hint pbx-intro">
-          Ring all rings every member at once. Hunt rings them one after another, for the ring time each.
-          Phones can also dial a group's number directly.
+          Ring all rings every member at once. Hunt rings them one after another, for the ring time each. Queue holds
+          callers in line, with music and their place, for the members signed in and free (staff sign in and out
+          on the portal or with *45 / *45 + the group's number; click a member here). Phones can also dial a
+          group's number directly. Queues need the one-time queues.conf include (README).
         </p>
 
         {config.ring_groups.length === 0 && !group && <p className="panel-empty">No ring groups yet.</p>}
@@ -2097,17 +2095,27 @@ function InboundSection({ config, send, busy }) {
                 <span className="idea-priority idea-priority-medium">{g.number}</span>
                 <span className="idea-title">{g.name}</span>
                 <span className="pbx-hint">
-                  {g.strategy === "hunt" ? "Hunt" : "Ring all"} · {g.ring_time}s
-                  {" · "}{g.voicemail ? `voicemail to ${g.voicemail}` : "no voicemail"}
+                  {GROUP_HOW[g.strategy]} · {g.ring_time}s{g.strategy === "queue" ? " a try, wait up to " +
+                    `${Math.round(g.max_wait / 6) / 10} min` : ""}
+                  {" · then "}{g.overflow ? describeTarget(config, g.overflow) : "hang up"}
                 </span>
               </div>
               <div className="pbx-chips">
-                {g.members.map((m) => (
-                  <span key={m} className={`pbx-chip ${extName(m)?.enabled ? "" : "pbx-chip-off"}`}
-                    title={extName(m)?.enabled ? "" : "Disabled: skipped until re-enabled"}>
-                    {m} · {extName(m)?.name}
-                  </span>
-                ))}
+                {g.members.map((m) => {
+                  const out = g.strategy === "queue" && !g.signed_in.includes(m);
+                  const chip = `${m} · ${extName(m)?.name}${out ? " (out)" : ""}`;
+                  const cls = `pbx-chip ${extName(m)?.enabled && !out ? "" : "pbx-chip-off"}`;
+                  return g.strategy === "queue" ? (
+                    <button key={m} type="button" className={cls} disabled={busy}
+                      title={out ? "Signed out: click to sign in" : "Signed in: click to sign out"}
+                      onClick={() => send("PUT", `/queues/${g.number}/agent/${m}`, { signed_in: out },
+                        `${m} signed ${out ? "in to" : "out of"} ${g.name}.`)}>{chip}</button>
+                  ) : (
+                    <span key={m} className={cls} title={extName(m)?.enabled ? "" : "Disabled: skipped until re-enabled"}>
+                      {chip}
+                    </span>
+                  );
+                })}
               </div>
               <div className="idea-item-foot">
                 <button className="ticket-action-btn" onClick={() => setGroup({ ...g, isNew: false })}>Edit</button>
@@ -2136,6 +2144,7 @@ function InboundSection({ config, send, busy }) {
                 onChange={(e) => setGroup({ ...group, strategy: e.target.value })}>
                 <option value="ringall">Ring all</option>
                 <option value="hunt">Hunt (one by one)</option>
+                <option value="queue">Queue (callers wait in line)</option>
               </select>
               <label className="idea-field">
                 Ring time
@@ -2160,13 +2169,31 @@ function InboundSection({ config, send, busy }) {
                 </label>
               ))}
             </div>
+            {group.strategy === "queue" && (
+              <div className="idea-form-row pbx-gap">
+                <select className="idea-select pbx-select" value={group.queue_order}
+                  onChange={(e) => setGroup({ ...group, queue_order: e.target.value })}>
+                  {Object.entries(config.queue_orders || {}).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                </select>
+                <label className="idea-field">Longest wait
+                  <input className="idea-input pbx-num-input" type="number" min={30} max={3600} value={group.max_wait}
+                    onChange={(e) => setGroup({ ...group, max_wait: e.target.value })} /> s</label>
+                <label className="idea-field">Break after a call
+                  <input className="idea-input pbx-num-input" type="number" min={0} max={600} value={group.wrapup}
+                    onChange={(e) => setGroup({ ...group, wrapup: e.target.value })} /> s</label>
+                <label className="idea-field">Most waiting
+                  <input className="idea-input pbx-num-input" type="number" min={0} max={100} value={group.max_callers}
+                    onChange={(e) => setGroup({ ...group, max_callers: e.target.value })} /> (0: no limit)</label>
+                <label className="pbx-toggle">
+                  <input type="checkbox" checked={group.announce}
+                    onChange={(e) => setGroup({ ...group, announce: e.target.checked })} /> Tell callers their place
+                </label>
+              </div>
+            )}
             <label className="pbx-field pbx-gap">
-              <span>If nobody answers, leave a voicemail in</span>
-              <select className="idea-select pbx-select" value={group.voicemail || ""}
-                onChange={(e) => setGroup({ ...group, voicemail: e.target.value })}>
-                <option value="">No voicemail (the call ends after the ring time)</option>
-                {config.extensions.map((e) => <option key={e.ext} value={e.ext}>{e.ext} · {e.name}</option>)}
-              </select>
+              <span>{group.strategy === "queue" ? "After the longest wait, or with nobody signed in" : "If nobody answers"}</span>
+              <TargetSelect config={config} self={group.number} value={group.overflow || ""}
+                onChange={(v) => setGroup({ ...group, overflow: v })} empty="Hang up" />
             </label>
             <div className="ticket-action-buttons">
               <button className="ticket-action-btn" onClick={() => setGroup(null)}>Cancel</button>
