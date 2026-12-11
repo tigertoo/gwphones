@@ -654,7 +654,7 @@ keep **3 digits, 200–299**. Every pattern follows the tenant's own
 (`TenantNames.ext_pattern`/`ext_regex`): `_[2-8]XXX` for calling, `**`
 pickup, click to call (`EXTEN:0:4`), forwarding targets, the feature
 codes' own-extension check; recording names take 3 or 4 digits. Ring
-groups (6XX), menus (5XX), hours (4XX) and park (700) stay 3 digits for
+groups (6XX), menus (5XX) and park (700) stay 3 digits for
 everyone: a phone sends the whole number, so 600 and 6000 can't be
 confused. Logins stay tenant code + extension; the length tells the two
 apart (1002201: 3 digits, 10032001: 4), so phones set up before keep
@@ -1150,22 +1150,45 @@ and callers waiting stay through it. A save says so if the include is
 missing. `asterisk -rx "queue show q1001-600"` shows a group's queue
 (q<tenant code>-<number>), its members and the callers waiting.
 
-### Business hours (`backend/hours.py`)
+### Opening hours (`backend/hours.py`)
 
-A schedule (400-499) sends calls to one place when open and another when
-closed, e.g. the main menu by day and voicemail at night. Each day can
-have up to four openings (around lunch, say); dates added as closed (bank
-holidays) are closed all day, and past ones are dropped on save. "Close
-now" / "Open now" overrides the clock until it's switched back. Inbound
-numbers, call links, IVR keys and phones can ring a schedule; a
-schedule's own open/closed targets can't be another schedule (nothing
-would stop a loop).
+An IVR menu or a ring group can have opening hours (off: always open).
+Each day can have up to four openings (around lunch, say); outside them,
+calls go where the menu or group sends closed calls (any destination: a
+"we're closed" menu, voicemail, another group). "Close now" / "Open now"
+overrides the clock until it's switched back.
+
+Special periods (up to 30) come before the week on their dates: a name,
+first and last day, and either no openings (closed all day) or their own
+(each day of the period), and optionally a place of their own for closed
+calls (Christmas: a menu saying when you're back). Where periods overlap,
+the shorter wins, then the first listed (Christmas Eve's half day inside
+the Christmas closure). Periods that are over are dropped on save.
+
+The hours apply on every way into the menu or group (inbound numbers,
+call links, other menus' keys, phones dialling it). The check comes first
+in its call, after its hop count (so menus and groups closing onto each
+other still end) and before a menu answers or a group rings anyone.
 
 Times are in `PBX_TIMEZONE` (default Europe/Dublin), passed to Asterisk
-explicitly, so the VPS's own clock zone doesn't matter. Each schedule is
-`[portal-hours-4XX]`: it compares `${STRFTIME(${EPOCH},<zone>,%u%H%M)}`
-(Monday 09:30 is 10930) with each opening as numbers, start included, end
-not, which is the same rule the service uses for its open/closed badge.
+explicitly, so the VPS's own clock zone doesn't matter. The dialplan
+compares `${STRFTIME(${EPOCH},<zone>,...)}` as numbers: the date as
+YYYYMMDD for periods, the time as 1HHMM within a period, and day + time
+for the week (Monday 09:30 is 10930), start included, end not. The
+service's open/closed badge uses the same rule (`pbx.hours_state`).
+
+Until 10 December 2026 hours were schedules of their own (numbers 4XX,
+open to one place and closed to another). On the first start after that,
+each schedule moves onto the menu or ring group it opened to (its week,
+closed target and override; its closed days become one-day periods,
+days in a row one period), and everything that rang the schedule (inbound
+numbers, call links, menu keys and fallbacks, group overflows, the
+default inbound route) rings that menu or group instead. The old table is
+kept as `business_hours_moved`. If any schedule can't move (it opened to
+an extension, voicemail or another schedule, or two opened to the same
+menu or group), nothing moves: the change log says which, and the
+schedules stay in the database (but no longer answer) until they're
+changed by hand.
 
 ### Price cap and cheapest route (`backend/lcr.py`)
 

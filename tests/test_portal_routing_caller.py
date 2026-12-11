@@ -1,6 +1,6 @@
-"""Ring groups, IVR menus (and greetings) and business hours for the
-portal caller: across two tenants that both have a group 600, menu 500
-and hours 400, every change touches only the portal's tenant, and nothing
+"""Ring groups and IVR menus (with greetings and opening hours) for the
+portal caller: across two tenants that both have a group 600 and menu 500
+(with hours), every change touches only the portal's tenant, and nothing
 of the other tenant can be named as a destination."""
 import os
 
@@ -14,14 +14,14 @@ MAIN_GREETING, ACME_GREETING = b"\x11" * 8000, b"\x22" * 8000
 @pytest.fixture
 def routing(two):
     main, pbx, op, portal, acme = two
-    import hours, ivr
+    import ivr
     for tid in (1, acme):
         token = pbx._current_tenant.set(tid)
         try:
             pbx.api_create_group(pbx.RingGroupRequest(number="600", name=f"T{tid} group", members=["201", "202"]))
-            ivr.api_create_menu(ivr.MenuRequest(number="500", name=f"T{tid} menu", options={"1": "201", "2": "600"}))
-            hours.api_create_hours(hours.HoursRequest(number="400", name=f"T{tid} hours", week={"mon": [["09:00", "17:00"]]},
-                                                      open_target="600", closed_target="vm:201"))
+            ivr.api_create_menu(ivr.MenuRequest(number="500", name=f"T{tid} menu", options={"1": "201", "2": "600"},
+                                                hours={"on": True, "week": {"mon": [["09:00", "17:00"]]},
+                                                       "closed_target": "vm:201"}))
             ivr.write_ulaw(pbx.greeting_path("500", pbx.tenant_names(pbx.get_db(), tid)),
                            MAIN_GREETING if tid == 1 else ACME_GREETING)
             if tid == 1:  # the main tenant's alone
@@ -42,9 +42,9 @@ def test_routing_list_is_the_tenants(routing):
     r = portal.get("/api/pbx/routing").json()
     assert [g["name"] for g in r["ring_groups"]] == [f"T{acme} group"]
     assert [m["name"] for m in r["ivr_menus"]] == [f"T{acme} menu"] and r["ivr_menus"][0]["greeting"]
-    assert [h["name"] for h in r["business_hours"]] == [f"T{acme} hours"]
+    assert r["ivr_menus"][0]["hours"]["on"] and r["ivr_menus"][0]["hours"]["week"]["mon"] == [["09:00", "17:00"]]
     values = {d["value"] for d in r["destinations"]}
-    assert {"201", "202", "600", "500", "400", "vm:201", "hangup"} <= values
+    assert {"201", "202", "600", "500", "vm:201", "hangup"} <= values
     assert not values & {"203", "601", "vm:203"}  # the main tenant's alone
     assert r["numbers"] == []  # the main tenant's number isn't Acme's
     assert "Main" not in str(r) and "T1 " not in str(r)
@@ -54,10 +54,11 @@ def test_routing_list_is_the_tenants(routing):
     ("/api/pbx/ivr", {"name": "Bad", "options": {"1": "203"}}),
     ("/api/pbx/ivr", {"name": "Bad", "options": {"1": "vm:203"}}),
     ("/api/pbx/ivr", {"name": "Bad", "options": {"1": "201"}, "fallback": "601"}),
-    ("/api/pbx/hours", {"name": "Bad", "week": {"mon": [["09:00", "17:00"]]}, "open_target": "601",
-                        "closed_target": "hangup"}),
-    ("/api/pbx/hours", {"name": "Bad", "week": {"mon": [["09:00", "17:00"]]}, "open_target": "201",
-                        "closed_target": "vm:203"}),
+    ("/api/pbx/ivr", {"name": "Bad", "options": {"1": "201"}, "hours": {"on": True, "closed_target": "601"}}),
+    ("/api/pbx/ivr", {"name": "Bad", "options": {"1": "201"}, "hours": {
+        "on": True, "closed_target": "hangup",
+        "periods": [{"name": "X", "start": "2099-01-01", "end": "2099-01-02", "closed_target": "vm:203"}]}}),
+    ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201"], "hours": {"on": True, "closed_target": "vm:203"}}),
     ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201", "203"]}),
     ("/api/pbx/ringgroups", {"name": "Bad", "members": ["201"], "overflow": "203"}),
 ])
@@ -96,14 +97,16 @@ def test_in_use_check_is_the_tenants(routing):
 
 def test_hours_and_override_are_the_tenants(routing):
     main, pbx, op, portal, acme = routing
-    before = row(pbx, "business_hours", 1, "400")
-    assert portal.put("/api/pbx/hours/400/override", json={"override": "closed"}).status_code == 200
-    assert row(pbx, "business_hours", acme, "400")["override"] == "closed" and row(pbx, "business_hours", 1, "400") == before
-    assert portal.put("/api/pbx/hours/400", json={"name": "Office", "week": {"tue": [["08:00", "12:00"]]},
-                                                  "open_target": "201", "closed_target": "hangup"}).status_code == 200
-    assert row(pbx, "business_hours", acme, "400")["name"] == "Office" and row(pbx, "business_hours", 1, "400") == before
-    assert portal.delete("/api/pbx/hours/400").status_code == 200
-    assert row(pbx, "business_hours", acme, "400") is None and row(pbx, "business_hours", 1, "400") == before
+    before = row(pbx, "ivr_menus", 1, "500")
+    assert portal.put("/api/pbx/ivr/500/override", json={"override": "closed"}).status_code == 200
+    assert row(pbx, "ivr_menus", acme, "500")["override"] == "closed" and row(pbx, "ivr_menus", 1, "500") == before
+    assert portal.put("/api/pbx/ivr/500", json={"name": "Office", "options": {"1": "201"}, "hours": {
+        "on": True, "week": {"tue": [["08:00", "12:00"]]}, "closed_target": "hangup"}}).status_code == 200
+    assert row(pbx, "ivr_menus", acme, "500")["closed_target"] == "hangup" and row(pbx, "ivr_menus", 1, "500") == before
+    gbefore = row(pbx, "ring_groups", 1, "600")
+    assert portal.put("/api/pbx/ringgroups/600/override", json={"override": "open"}).status_code == 200
+    assert row(pbx, "ring_groups", acme, "600")["override"] == "open" and row(pbx, "ring_groups", 1, "600") == gbefore
+    assert portal.put("/api/pbx/ringgroups/601/override", json={"override": "open"}).status_code == 404
 
 
 def test_greetings_are_the_tenants(routing):
@@ -125,7 +128,7 @@ def test_suspended_routing_read_only(routing):
     op.put(f"/api/pbx/tenants/{acme}", json={"name": "Acme", "status": "suspended"})
     assert portal.get("/api/pbx/routing").status_code == 200
     assert portal.get("/api/pbx/ivr/500/greeting").status_code == 200
-    assert portal.put("/api/pbx/hours/400/override", json={"override": "open"}).status_code == 403
+    assert portal.put("/api/pbx/ivr/500/override", json={"override": "open"}).status_code == 403
     assert portal.delete("/api/pbx/ivr/500/greeting").status_code == 403
 
 

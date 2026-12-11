@@ -1,4 +1,4 @@
-"""The portal's ring groups, IVR menus (and greetings) and business hours:
+"""The portal's ring groups and IVR menus (greetings and opening hours):
 admins only, and against the real gwphones app."""
 import os
 import re
@@ -29,20 +29,23 @@ def test_build_a_call_flow(world):
     assert g.status_code == 200 and g.json()["number"] == "600"
     m = admin.post("/api/menus", json={"name": "Welcome", "options": {"1": "600", "2": "vm:201"}, "fallback": "hangup"})
     assert m.status_code == 200 and m.json()["number"] == "500"
-    h = admin.post("/api/hours", json={"name": "Opening hours", "week": {"mon": [["09:00", "17:30"]]},
-                                       "open_target": "500", "closed_target": "vm:201"})
-    assert h.status_code == 200 and h.json()["number"] == "400"
+    h = admin.put("/api/menus/500", json={"name": "Welcome", "options": {"1": "600", "2": "vm:201"}, "fallback": "hangup",
+                                          "hours": {"on": True, "week": {"mon": [["09:00", "17:30"]]},
+                                                    "closed_target": "vm:201", "periods": [
+                                                        {"name": "Christmas", "start": "2099-12-24", "end": "2099-12-26"}]}})
+    assert h.status_code == 200, h.text
     r = admin.get("/api/routing").json()
     assert [x["number"] for x in r["ring_groups"]] == ["600"] and r["ivr_menus"][0]["options"] == {"1": "600", "2": "vm:201"}
-    assert r["business_hours"][0]["open_target"] == "500"
+    hrs = r["ivr_menus"][0]["hours"]
+    assert hrs["on"] and hrs["closed_target"] == "vm:201" and hrs["periods"][0]["name"] == "Christmas"
     values = {d["value"] for d in r["destinations"]}
-    assert {"201", "202", "600", "500", "400", "vm:201", "hangup"} <= values and "203" not in values
-    assert admin.put("/api/hours/400/override", json={"override": "closed"}).status_code == 200
-    assert admin.get("/api/routing").json()["business_hours"][0]["override"] == "closed"
+    assert {"201", "202", "600", "500", "vm:201", "hangup"} <= values and "203" not in values
+    assert admin.put("/api/menus/500/override", json={"override": "closed"}).status_code == 200
+    assert admin.get("/api/routing").json()["ivr_menus"][0]["hours"]["override"] == "closed"
+    assert admin.put("/api/groups/600/override", json={"override": "open"}).status_code == 200
     # in use: gwphones' plain answer is passed on
     r = admin.delete("/api/groups/600")
     assert r.status_code == 409 and "Change that first" in r.json()["detail"]
-    assert admin.delete("/api/hours/400").status_code == 200
     assert admin.delete("/api/menus/500").status_code == 200 and admin.delete("/api/groups/600").status_code == 200
 
 

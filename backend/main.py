@@ -93,7 +93,7 @@ PORTAL_ROUTES = {
     ("GET", "/api/pbx/recordings"),
     ("GET", "/api/pbx/recordings/file/{name}"),
     ("DELETE", "/api/pbx/recordings/file/{name}"),
-    # Ring groups, IVR menus (and greetings) and business hours: the portal
+    # Ring groups, IVR menus (and greetings) and their opening hours: the portal
     # lets only a tenant's admins at these.
     ("GET", "/api/pbx/routing"),
     ("POST", "/api/pbx/ringgroups"),
@@ -108,10 +108,9 @@ PORTAL_ROUTES = {
     # Ring groups that queue (queues.py): staff sign themselves in and out (the portal checks it's their extension).
     ("GET", "/api/pbx/queues/agent/{ext}"),
     ("PUT", "/api/pbx/queues/{number}/agent/{ext}"),
-    ("POST", "/api/pbx/hours"),
-    ("PUT", "/api/pbx/hours/{number}"),
-    ("PUT", "/api/pbx/hours/{number}/override"),
-    ("DELETE", "/api/pbx/hours/{number}"),
+    # opening hours (hours.py): set with the menu or group; open now / closed now by hand
+    ("PUT", "/api/pbx/ivr/{number}/override"),
+    ("PUT", "/api/pbx/ringgroups/{number}/override"),
     # Where the tenant's own numbers go (only that: adding, taking or
     # removing a number is the operator's, POST /inbound isn't here).
     ("PUT", "/api/pbx/inbound/{did}/target"),
@@ -348,7 +347,7 @@ from calllinks import router as calllinks_router, public_router as calllinks_pub
 app.include_router(calllinks_router)
 app.include_router(calllinks_public_router)
 
-# IVR menus and their greetings, business hours and call recordings.
+# IVR menus and their greetings, opening hours and call recordings.
 from ivr import router as ivr_router  # noqa: E402
 from hours import router as hours_router  # noqa: E402
 from recordings import router as recordings_router  # noqa: E402

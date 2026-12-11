@@ -1,4 +1,4 @@
-"""Ring groups, IVR menus (with their greetings) and business hours: for a
+"""Ring groups and IVR menus (with their greetings and opening hours): for a
 tenant's admins only, so every route here sits on a router that checks
 that itself (a route added here can't forget it).
 
@@ -34,16 +34,15 @@ def api_routing(me: Signed = Depends(admin)):
     pick = lambda d, keys: {k: d.get(k) for k in keys}
     return {
         "ring_groups": [pick(g, ("number", "name", "strategy", "ring_time", "members", "overflow", "queue_order",
-                                 "max_wait", "wrapup", "max_callers", "announce", "signed_in")) for g in r["ring_groups"]],
+                                 "max_wait", "wrapup", "max_callers", "announce", "signed_in", "hours"))
+                        for g in r["ring_groups"]],
         "queue_orders": r["queue_orders"],
         "sign_code": r["sign_code"],
-        "ivr_menus": [pick(m, ("number", "name", "options", "fallback", "timeout", "retries", "direct_dial", "greeting"))
-                      for m in r["ivr_menus"]],
-        "business_hours": [pick(h, ("number", "name", "week", "holidays", "open_target", "closed_target", "override",
-                                    "open_now")) for h in r["business_hours"]],
+        "ivr_menus": [pick(m, ("number", "name", "options", "fallback", "timeout", "retries", "direct_dial", "greeting",
+                               "hours")) for m in r["ivr_menus"]],
         "destinations": [pick(d, ("value", "label", "kind", "enabled")) for d in r["destinations"]],
         "numbers": [pick(n, ("did", "label", "target")) for n in r["numbers"]],
-        "limits": pick(r["limits"], ("group_min", "group_max", "menu_min", "menu_max", "hours_min", "hours_max")),
+        "limits": pick(r["limits"], ("group_min", "group_max", "menu_min", "menu_max")),
         "timezone": r["timezone"],
     }
 
@@ -75,6 +74,7 @@ class Group(BaseModel):
     wrapup: int = 5
     max_callers: int = 0
     announce: bool = True
+    hours: Optional[dict] = None  # opening hours (gwphones checks them); none: kept as they are
 
 
 @router.post("/groups")
@@ -105,6 +105,7 @@ class Menu(BaseModel):
     timeout: int = 6
     retries: int = 3
     direct_dial: bool = False
+    hours: Optional[dict] = None
 
 
 @router.post("/menus")
@@ -155,43 +156,21 @@ def api_delete_greeting(number: str, request: Request, me: Signed = Depends(admi
     return _done(r)
 
 
-# -- business hours ---------------------------------------------------------------------------
-
-class Hours(BaseModel):
-    number: Optional[str] = None
-    name: str
-    week: Dict[str, List[List[str]]] = {}
-    holidays: List[str] = []
-    open_target: str = ""
-    closed_target: str = ""
-    override: str = ""
-
+# -- open now / closed now, by hand (a menu's or group's opening hours) ----------------------------
 
 class Override(BaseModel):
     override: str = ""  # "", "open" or "closed"
 
 
-@router.post("/hours")
-def api_new_hours(req: Hours, request: Request, me: Signed = Depends(admin)):
-    return _save(me, request, "POST", "/hours", _body(req), "business hours created")
+@router.put("/menus/{number}/override")
+def api_menu_override(number: str, req: Override, request: Request, me: Signed = Depends(admin)):
+    return _save(me, request, "PUT", f"/ivr/{number}/override", _body(req), f"menu {number} {req.override or 'by its hours'}")
 
 
-@router.put("/hours/{number}")
-def api_change_hours(number: str, req: Hours, request: Request, me: Signed = Depends(admin)):
-    return _save(me, request, "PUT", f"/hours/{number}", _body(req), "business hours changed")
-
-
-@router.put("/hours/{number}/override")
-def api_override(number: str, req: Override, request: Request, me: Signed = Depends(admin)):
-    return _save(me, request, "PUT", f"/hours/{number}/override", _body(req), f"business hours override {req.override or 'off'}")
-
-
-@router.delete("/hours/{number}")
-def api_delete_hours(number: str, request: Request, me: Signed = Depends(admin)):
-    _saving(me.user)
-    r = gw.call(me.user, "DELETE", f"/hours/{number}")
-    _audit(me, request, "business hours deleted", number)
-    return _done(r)
+@router.put("/groups/{number}/override")
+def api_group_override(number: str, req: Override, request: Request, me: Signed = Depends(admin)):
+    return _save(me, request, "PUT", f"/ringgroups/{number}/override", _body(req),
+                 f"ring group {number} {req.override or 'by its hours'}")
 
 
 # -- where the organisation's numbers go ------------------------------------------------------

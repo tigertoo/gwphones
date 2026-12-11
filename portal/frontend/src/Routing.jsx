@@ -3,21 +3,22 @@ import { ApiError, del, get, post, put } from "./api";
 import { playMulaw, startRecording, toMulaw } from "./ivrAudio";
 import { Button, Field, Message, useAction } from "./ui";
 
-// Call routing, for admins: opening hours (with "closed today" at the top
-// of each), IVR menus with their greetings, ring groups, and where the
-// organisation's numbers go (read only: we set those). Destinations come
-// from the API with their labels.
+// Call routing, for admins: IVR menus with their greetings, ring groups
+// (each with opening hours if wanted, and "closed now" at the top), where
+// the organisation's numbers go (read only: we set those), and call links.
+// Destinations come from the API with their labels.
 
 const DAYS = [["mon", "Monday"], ["tue", "Tuesday"], ["wed", "Wednesday"], ["thu", "Thursday"], ["fri", "Friday"],
   ["sat", "Saturday"], ["sun", "Sunday"]];
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*", "#"];
-const KINDS = [["extension", "Ring an extension"], ["group", "Ring group"], ["menu", "Menu"], ["hours", "Opening hours"],
+const KINDS = [["extension", "Ring an extension"], ["group", "Ring group"], ["menu", "Menu"],
   ["voicemail", "Voicemail"], ["hangup", "Other"]];
+const NO_HOURS = { on: false, week: {}, closed_target: "", override: "", periods: [] };
 
 export function Routing() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-  const [part, setPart] = useState("hours");
+  const [part, setPart] = useState("menus");
   const load = useCallback(() => get("/routing").then((r) => { setData(r); setError(null); }).catch((e) => setError(e.message)), []);
   useEffect(() => { load(); }, [load]);
   if (error) return <Message kind="error">{error}</Message>;
@@ -26,13 +27,12 @@ export function Routing() {
     <section>
       <h2>Call routing</h2>
       <div className="seg" role="tablist">
-        {[["hours", "Opening hours"], ["menus", "Menus"], ["groups", "Ring groups"], ["numbers", "Numbers"],
+        {[["menus", "Menus"], ["groups", "Ring groups"], ["numbers", "Numbers"],
           ["links", "Call links"]].map(([k, label]) => (
           <button key={k} role="tab" aria-selected={part === k} className={`seg-btn ${part === k ? "seg-on" : ""}`}
             onClick={() => setPart(k)}>{label}</button>
         ))}
       </div>
-      {part === "hours" && <HoursList data={data} onChange={load} />}
       {part === "menus" && <Menus data={data} onChange={load} />}
       {part === "groups" && <Groups data={data} onChange={load} />}
       {part === "numbers" && <Numbers data={data} onChange={load} />}
@@ -67,128 +67,105 @@ function Destination({ data, value, onChange, empty = "Choose…", exclude = [],
   );
 }
 
-// -- opening hours ------------------------------------------------------------------------------
+// -- opening hours (a menu's or ring group's) ----------------------------------------------------
 
-function HoursList({ data, onChange }) {
-  const [making, setMaking] = useState(false);
-  return (
-    <>
-      <p className="small muted">Send calls one way while you're open and another when you're closed. A number, a menu
-        key or a call link can point at opening hours.</p>
-      <ul className="list">
-        {data.business_hours.map((h) => <HoursItem key={h.number} h={h} data={data} onChange={onChange} />)}
-      </ul>
-      {making ? <HoursEditor data={data} onDone={() => { setMaking(false); onChange(); }} onCancel={() => setMaking(false)} />
-        : <Button kind="secondary" onClick={() => setMaking(true)}>New opening hours</Button>}
-    </>
-  );
-}
-
-function HoursItem({ h, data, onChange }) {
-  const [open, setOpen] = useState(false);
+// Open or closed now, and switching it by hand. path: "/menus/500" or "/groups/600".
+function HoursSwitch({ hours, path, onChange }) {
   const a = useAction();
-  const override = (value) => a.run(() => put(`/hours/${h.number}/override`, { override: value }),
+  if (!hours?.on) return null;
+  const override = (value) => a.run(() => put(`${path}/override`, { override: value }),
     value === "closed" ? "Closed until you switch it back." : value === "open" ? "Open until you switch it back." : "Back to the hours.")
     .then((r) => r && onChange());
-  const state = h.override === "closed" ? "Closed (switched)" : h.override === "open" ? "Open (switched)" : h.open_now ? "Open now" : "Closed now";
+  const state = hours.override === "closed" ? "Closed (switched by hand)" : hours.override === "open" ? "Open (switched by hand)"
+    : hours.open_now ? "Open now, by its hours" : "Closed now, by its hours";
   return (
-    <li className={`row ${open ? "row-open" : ""}`}>
-      <div className="row-head static">
-        <span className="ext">{h.number}</span>
-        <span className="grow">{h.name}<span className="small muted block">{state}</span></span>
-        <span className={`tag ${h.open_now && h.override !== "closed" || h.override === "open" ? "" : "tag-off"}`}>
-          {h.override ? "Switched" : h.open_now ? "Open" : "Closed"}</span>
+    <div className="block">
+      <p><span className={`tag ${hours.open_now ? "" : "tag-off"}`}>{hours.open_now ? "Open" : "Closed"}</span> {state}</p>
+      <div className="buttons">
+        {hours.override !== "closed" && <Button kind="secondary" busy={a.busy} onClick={() => override("closed")}>Close now</Button>}
+        {hours.override !== "open" && <Button kind="secondary" busy={a.busy} onClick={() => override("open")}>Open now</Button>}
+        {hours.override && <Button kind="secondary" busy={a.busy} onClick={() => override("")}>Back to the hours</Button>}
       </div>
-      <div className="editor">
-        <div className="buttons">
-          {h.override !== "closed" && <Button kind="secondary" busy={a.busy} onClick={() => override("closed")}>Close now</Button>}
-          {h.override !== "open" && <Button kind="secondary" busy={a.busy} onClick={() => override("open")}>Open now</Button>}
-          {h.override && <Button kind="secondary" busy={a.busy} onClick={() => override("")}>Back to the hours</Button>}
-          <Button kind="secondary" onClick={() => setOpen(!open)}>{open ? "Close" : "Change"}</Button>
-        </div>
-        {a.show}
-        <p className="small muted">Open: to {describe(data, h.open_target)}. Closed: to {describe(data, h.closed_target)}.</p>
-        {open && <HoursEditor data={data} h={h} onDone={() => { setOpen(false); onChange(); }} onCancel={() => setOpen(false)} />}
-      </div>
-    </li>
+      {a.show}
+    </div>
   );
 }
 
-function HoursEditor({ data, h, onDone, onCancel }) {
-  const [name, setName] = useState(h?.name || "");
-  const [week, setWeek] = useState(() => Object.fromEntries(DAYS.map(([d]) => [d, h?.week?.[d] || []])));
-  const [holidays, setHolidays] = useState(h?.holidays || []);
-  const [newDay, setNewDay] = useState("");
-  const [openTo, setOpenTo] = useState(h?.open_target || "");
-  const [closedTo, setClosedTo] = useState(h?.closed_target || "");
-  const a = useAction();
-  const setRange = (day, i, j, v) => setWeek({ ...week, [day]: week[day].map((r, k) => (k === i ? (j ? [r[0], v] : [v, r[1]]) : r)) });
-  const save = async () => {
-    const body = { name, week, holidays, open_target: openTo, closed_target: closedTo, override: h?.override || "" };
-    const r = await a.run(() => (h ? put(`/hours/${h.number}`, body) : post("/hours", body)), "Saved.");
-    if (r) onDone();
-  };
-  const remove = async () => {
-    if (!window.confirm(`Delete opening hours ${h.number} (${h.name})?`)) return;
-    const r = await a.run(() => del(`/hours/${h.number}`), "Deleted.");
-    if (r) onDone();
-  };
+function Ranges({ ranges, onChange, label }) {
+  const set = (i, j, v) => onChange(ranges.map((r, k) => (k === i ? (j ? [r[0], v] : [v, r[1]]) : r)));
   return (
-    <div className="card">
-      <Field label="Name"><input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Office hours" /></Field>
-      <div className="block">
-        <h3>Open</h3>
-        {DAYS.map(([d, label]) => (
-          <div key={d} className="day">
-            <span className="day-name">{label}</span>
-            <div className="day-ranges">
-              {week[d].length === 0 && <span className="small muted">Closed</span>}
-              {week[d].map((r, i) => (
-                <div key={i} className="range">
-                  <input type="time" value={r[0]} onChange={(e) => setRange(d, i, 0, e.target.value)} aria-label={`${label} opens`} />
-                  <span>–</span>
-                  <input type="time" value={r[1]} onChange={(e) => setRange(d, i, 1, e.target.value)} aria-label={`${label} closes`} />
-                  <button type="button" className="link" onClick={() => setWeek({ ...week, [d]: week[d].filter((_, k) => k !== i) })}
-                    aria-label="Remove">✕</button>
-                </div>
-              ))}
-              {week[d].length < 4 && (
-                <button type="button" className="link" onClick={() => setWeek({ ...week, [d]: [...week[d], ["09:00", "17:00"]] })}>
-                  + Add opening</button>
-              )}
+    <div className="day-ranges">
+      {ranges.length === 0 && <span className="small muted">Closed</span>}
+      {ranges.map((r, i) => (
+        <div key={i} className="range">
+          <input type="time" value={r[0]} onChange={(e) => set(i, 0, e.target.value)} aria-label={`${label} opens`} />
+          <span>–</span>
+          <input type="time" value={r[1]} onChange={(e) => set(i, 1, e.target.value)} aria-label={`${label} closes`} />
+          <button type="button" className="link" onClick={() => onChange(ranges.filter((_, k) => k !== i))}
+            aria-label="Remove">✕</button>
+        </div>
+      ))}
+      {ranges.length < 4 && (
+        <button type="button" className="link" onClick={() => onChange([...ranges, ["09:00", "17:00"]])}>+ Add opening</button>
+      )}
+    </div>
+  );
+}
+
+// The hours themselves, in a menu's or group's editor. value: { on, week, closed_target, override, periods }.
+function OpeningHours({ data, value, onChange, self }) {
+  const h = value || NO_HOURS;
+  const set = (k, v) => onChange({ ...h, [k]: v });
+  const week = Object.fromEntries(DAYS.map(([d]) => [d, h.week?.[d] || []]));
+  const periods = h.periods || [];
+  const setPeriod = (i, k, v) => set("periods", periods.map((p, j) => (j === i ? { ...p, [k]: v } : p)));
+  return (
+    <div className="block">
+      <h3>Opening hours</h3>
+      <label className="check"><input type="checkbox" checked={h.on} onChange={(e) => set("on", e.target.checked)} /> Only
+        open at certain times (otherwise always open)</label>
+      {h.on && (
+        <>
+          {DAYS.map(([d, label]) => (
+            <div key={d} className="day">
+              <span className="day-name">{label}</span>
+              <Ranges ranges={week[d]} label={label} onChange={(r) => set("week", { ...week, [d]: r })} />
             </div>
-          </div>
-        ))}
-      </div>
-      <div className="block">
-        <h3>Closed on these days</h3>
-        {holidays.length === 0 && <p className="small muted">None.</p>}
-        <div className="chips">
-          {holidays.map((d) => (
-            <span key={d} className="tag">{d} <button type="button" className="chip-x" aria-label={`Remove ${d}`}
-              onClick={() => setHolidays(holidays.filter((x) => x !== d))}>✕</button></span>
           ))}
-        </div>
-        <div className="inline-form">
-          <input type="date" value={newDay} onChange={(e) => setNewDay(e.target.value)} aria-label="A closed day" />
-          <Button kind="secondary" disabled={!newDay} onClick={() => {
-            if (!holidays.includes(newDay)) setHolidays([...holidays, newDay].sort());
-            setNewDay("");
-          }}>Add</Button>
-        </div>
-      </div>
-      <Field label="While open, calls go to">
-        <Destination data={data} value={openTo} onChange={setOpenTo} exclude={["hours"]} label="While open" />
-      </Field>
-      <Field label="While closed, calls go to">
-        <Destination data={data} value={closedTo} onChange={setClosedTo} exclude={["hours"]} label="While closed" />
-      </Field>
-      {a.show}
-      <div className="buttons">
-        <Button busy={a.busy} disabled={!name.trim() || !openTo || !closedTo} onClick={save}>Save</Button>
-        <Button kind="secondary" onClick={onCancel}>Cancel</Button>
-        {h && <Button kind="danger" busy={a.busy} onClick={remove}>Delete</Button>}
-      </div>
+          <Field label="When closed, calls go to">
+            <Destination data={data} value={h.closed_target} onChange={(v) => set("closed_target", v)} self={self}
+              label="When closed" />
+          </Field>
+          <h3>Special periods</h3>
+          <p className="small muted">Holidays and other days with different hours: on their dates they come before the
+            week. Closed all day unless you add openings. A shorter period inside a longer one wins (a half day on
+            Christmas Eve inside a Christmas closure).</p>
+          {periods.map((p, i) => (
+            <div key={i} className="card">
+              <div className="two">
+                <Field label="Name"><input maxLength={40} value={p.name} placeholder="e.g. Christmas"
+                  onChange={(e) => setPeriod(i, "name", e.target.value)} /></Field>
+                <div className="buttons"><Button kind="secondary" onClick={() => set("periods", periods.filter((_, j) => j !== i))}>
+                  Remove</Button></div>
+              </div>
+              <div className="two">
+                <Field label="From"><input type="date" value={p.start} onChange={(e) => setPeriod(i, "start", e.target.value)} /></Field>
+                <Field label="To (the last day)"><input type="date" value={p.end} onChange={(e) => setPeriod(i, "end", e.target.value)} /></Field>
+              </div>
+              <div className="day">
+                <span className="day-name">Each day</span>
+                <Ranges ranges={p.hours || []} label={p.name || "Period"} onChange={(r) => setPeriod(i, "hours", r)} />
+              </div>
+              <Field label="When closed, calls go to">
+                <Destination data={data} value={p.closed_target} onChange={(v) => setPeriod(i, "closed_target", v)}
+                  empty="The usual place (above)" self={self} label="Period closed" />
+              </Field>
+            </div>
+          ))}
+          <Button kind="secondary" onClick={() => set("periods", [...periods, { name: "", start: "", end: "", hours: [],
+            closed_target: "" }])}>Add a special period</Button>
+        </>
+      )}
     </div>
   );
 }
@@ -217,10 +194,12 @@ function MenuItem({ m, data, onChange }) {
         <span className="ext">{m.number}</span>
         <span className="grow">{m.name}<span className="small muted block">
           {Object.keys(m.options).sort().map((k) => `${k}: ${describe(data, m.options[k]).replace(/^\d+ · /, "")}`).join(" · ")}</span></span>
+        {m.hours?.on && <span className={`tag ${m.hours.open_now ? "" : "tag-off"}`}>{m.hours.open_now ? "Open" : "Closed"}</span>}
         {!m.greeting && <span className="tag tag-off">No greeting</span>}
       </button>
       {open && (
         <div className="editor">
+          <HoursSwitch hours={m.hours} path={`/menus/${m.number}`} onChange={onChange} />
           <Greeting m={m} onChange={onChange} />
           <MenuEditor data={data} m={m} onDone={() => { setOpen(false); onChange(); }} onCancel={() => setOpen(false)} />
         </div>
@@ -306,6 +285,7 @@ function MenuEditor({ data, m, onDone, onCancel }) {
   const [timeout, setTimeoutS] = useState(m?.timeout || 6);
   const [retries, setRetries] = useState(m?.retries || 3);
   const [direct, setDirect] = useState(!!m?.direct_dial);
+  const [hours, setHours] = useState(m?.hours || NO_HOURS);
   const a = useAction();
   const setKey = (k, v) => {
     const next = { ...options };
@@ -313,7 +293,7 @@ function MenuEditor({ data, m, onDone, onCancel }) {
     setOptions(next);
   };
   const save = async () => {
-    const body = { name, options, fallback, timeout: Number(timeout), retries: Number(retries), direct_dial: direct };
+    const body = { name, options, fallback, timeout: Number(timeout), retries: Number(retries), direct_dial: direct, hours };
     const r = await a.run(() => (m ? put(`/menus/${m.number}`, body) : post("/menus", body)), "Saved.");
     if (r) onDone();
   };
@@ -344,6 +324,7 @@ function MenuEditor({ data, m, onDone, onCancel }) {
       </div>
       <label className="check"><input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
         Callers may also dial an extension number directly</label>
+      <OpeningHours data={data} value={hours} onChange={setHours} self={m?.number} />
       {a.show}
       <div className="buttons">
         <Button busy={a.busy} disabled={!name.trim() || !Object.keys(options).length} onClick={save}>Save</Button>
@@ -383,9 +364,12 @@ function GroupItem({ g, data, onChange }) {
           {HOW[g.strategy]}: {g.strategy === "queue"
             ? `${g.signed_in.length ? g.signed_in.join(", ") : "nobody"} signed in of ${g.members.join(", ")}`
             : g.members.join(", ")} · then {g.overflow ? describe(data, g.overflow) : "hang up"}</span></span>
+        {g.hours?.on && <span className={`tag ${g.hours.open_now ? "" : "tag-off"}`}>{g.hours.open_now ? "Open" : "Closed"}</span>}
       </button>
-      {open && <div className="editor"><GroupEditor data={data} g={g} onDone={() => { setOpen(false); onChange(); }}
-        onCancel={() => setOpen(false)} /></div>}
+      {open && <div className="editor">
+        <HoursSwitch hours={g.hours} path={`/groups/${g.number}`} onChange={onChange} />
+        <GroupEditor data={data} g={g} onDone={() => { setOpen(false); onChange(); }} onCancel={() => setOpen(false)} />
+      </div>}
     </li>
   );
 }
@@ -404,12 +388,13 @@ function GroupEditor({ data, g, onDone, onCancel }) {
   const [wrapup, setWrapup] = useState(g?.wrapup ?? 5);
   const [maxCallers, setMaxCallers] = useState(g?.max_callers ?? 0);
   const [announce, setAnnounce] = useState(g ? g.announce : true);
+  const [hours, setHours] = useState(g?.hours || NO_HOURS);
   const queue = strategy === "queue";
   const a = useAction();
   const toggle = (ext) => setMembers(members.includes(ext) ? members.filter((m) => m !== ext) : [...members, ext]);
   const save = async () => {
     const body = { name, members, strategy, ring_time: Number(ringTime), overflow, queue_order: order,
-      max_wait: Math.round(Number(maxWait) * 60), wrapup: Number(wrapup), max_callers: Number(maxCallers), announce };
+      max_wait: Math.round(Number(maxWait) * 60), wrapup: Number(wrapup), max_callers: Number(maxCallers), announce, hours };
     const r = await a.run(() => (g ? put(`/groups/${g.number}`, body) : post("/groups", body)), "Saved.");
     if (r) onDone();
   };
@@ -464,6 +449,7 @@ function GroupEditor({ data, g, onDone, onCancel }) {
         <Destination data={data} value={overflow} onChange={setOverflow} empty="Hang up" self={g?.number}
           label="If nobody answers" />
       </Field>
+      <OpeningHours data={data} value={hours} onChange={setHours} self={g?.number} />
       {a.show}
       <div className="buttons">
         <Button busy={a.busy} disabled={!name.trim() || !members.length} onClick={save}>Save</Button>

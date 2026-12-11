@@ -31,14 +31,17 @@ def seed():
     recordings.api_extension_recording("201", recordings.ExtensionRecording(always=True))
     recordings._store_notice(b"\xff" * 8000)
     pbx.api_create_group(pbx.RingGroupRequest(name="Everyone", members=["201", "202", "203"], overflow="vm:201"))
-    pbx.api_create_group(pbx.RingGroupRequest(name="Hunt", strategy="hunt", members=["202", "203"]))
+    pbx.api_create_group(pbx.RingGroupRequest(name="Hunt", strategy="hunt", members=["202", "203"], hours={
+        "on": True, "week": {d: [["08:00", "18:00"]] for d in ("mon", "tue", "wed", "thu", "fri")},
+        "closed_target": "vm:202"}))
     ivr.api_create_menu(ivr.MenuRequest(name="Main", options={"1": "600", "2": "vm:202", "0": "hangup"},
-                                        fallback="201", direct_dial=True))
+                                        fallback="201", direct_dial=True, hours=hours.OpeningHours(
+        on=True, week={"mon": [["09:00", "13:00"], ["14:00", "17:30"]], "fri": [["09:00", "16:00"]]},
+        closed_target="vm:201", periods=[
+            hours.Period(name="Christmas", start="2099-12-24", end="2100-01-02", closed_target="601"),
+            hours.Period(name="Christmas Eve", start="2099-12-24", end="2099-12-24", hours=[["09:00", "13:00"]])])))
     ivr.write_ulaw(pbx.greeting_path("500"), b"\xff" * 8000)
-    hours.api_create_hours(hours.HoursRequest(
-        name="Office", week={"mon": [["09:00", "13:00"], ["14:00", "17:30"]], "fri": [["09:00", "16:00"]]},
-        holidays=["2099-12-25"], open_target="500", closed_target="vm:201"))
-    pbx.api_set_inbound_route(pbx.InboundRouteRequest(did="35315550000", target="400", label="Main"))
+    pbx.api_set_inbound_route(pbx.InboundRouteRequest(did="35315550000", target="500", label="Main"))
     pbx.api_set_inbound_route(pbx.InboundRouteRequest(did="35315550001", target="202"))
     calllinks.api_add_call_link(calllinks.CallLinkRequest(label="Website", target="500"))
     calllinks.api_add_call_link(calllinks.CallLinkRequest(label="Video sales", target="600", video=True))

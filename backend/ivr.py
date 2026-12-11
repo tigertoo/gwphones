@@ -12,12 +12,13 @@ checks the length and stores the bytes for Asterisk to play.
 import asyncio
 import json
 import os
-from typing import Dict
+from typing import Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from hours import OpeningHours, save_hours
 from pbx import (MENU_KEYS, MENU_MAX, MENU_MIN, _clean_name, _in_range, _lock, _used_as_target,
                  apply_config, check_target, current_tenant, get_db, greeting_path, tenant_names)
 
@@ -36,6 +37,7 @@ class MenuRequest(BaseModel):
     timeout: int = 6
     retries: int = 3
     direct_dial: bool = False
+    hours: Optional[OpeningHours] = None  # opening hours; none: kept as they are
 
 
 def _target(conn, target: str, number: str) -> str:
@@ -86,8 +88,9 @@ def api_create_menu(req: MenuRequest):
                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                      (number, m["name"], json.dumps(m["options"]), m["fallback"], m["timeout"], m["retries"],
                       m["direct_dial"], tid))
+        said = save_hours(conn, "ivr_menus", number, req.hours)
         conn.commit()
-        result = apply_config(conn, f"Created IVR menu {number} ({m['name']}): {_summary(m)}")
+        result = apply_config(conn, f"Created IVR menu {number} ({m['name']}): {_summary(m)}{said}")
     return {"number": number, **result}
 
 
@@ -100,8 +103,9 @@ def api_update_menu(number: str, req: MenuRequest):
                         (m["name"], json.dumps(m["options"]), m["fallback"], m["timeout"], m["retries"],
                          m["direct_dial"], number, current_tenant())).rowcount == 0:
             raise HTTPException(404, "Menu not found.")
+        said = save_hours(conn, "ivr_menus", number, req.hours)
         conn.commit()
-        return apply_config(conn, f"Updated IVR menu {number}: {_summary(m)}")
+        return apply_config(conn, f"Updated IVR menu {number}: {_summary(m)}{said}")
 
 
 @router.delete("/ivr/{number}")

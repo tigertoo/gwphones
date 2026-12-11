@@ -1,13 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { MAX_SECONDS, playMulaw, startRecording, toMulaw } from "./ivrAudio";
+import { HoursEditor, HoursLine, NO_HOURS } from "./HoursEditor";
 
 // IVR menus ("press 1 for sales..."): see backend/ivr.py. Greetings are
 // converted here, in the browser, before they're sent (see ivrAudio.js).
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*", "#"];
-const EMPTY_MENU = { number: "", name: "", options: {}, fallback: "", timeout: 6, retries: 3, direct_dial: false };
+const EMPTY_MENU = { number: "", name: "", options: {}, fallback: "", timeout: 6, retries: 3, direct_dial: false,
+  hours: NO_HOURS };
 
-export function TargetSelect({ config, self, value, onChange, empty, schedules = true }) {
+export function TargetSelect({ config, self, value, onChange, empty }) {
   return (
     <select className="idea-select pbx-select" value={value} onChange={(e) => onChange(e.target.value)}>
       <option value="">{empty}</option>
@@ -24,11 +26,6 @@ export function TargetSelect({ config, self, value, onChange, empty, schedules =
           <option key={m.number} value={m.number}>{m.number} · {m.name}{m.number === self ? " (this one again)" : ""}</option>
         ))}
       </optgroup>
-      {schedules && (
-        <optgroup label="Business hours">
-          {config.business_hours.map((h) => <option key={h.number} value={h.number}>{h.number} · {h.name}</option>)}
-        </optgroup>
-      )}
       <optgroup label="Leave a voicemail">
         {config.extensions.map((e) => <option key={e.ext} value={`vm:${e.ext}`}>Voicemail {e.ext} · {e.name}</option>)}
       </optgroup>
@@ -42,7 +39,7 @@ export function describeTarget(config, t) {
   if (t === "hangup") return "hang up";
   if (t.startsWith("vm:")) return `voicemail ${t.slice(3)}`;
   const name = config.extensions.find((e) => e.ext === t)?.name || config.ring_groups.find((g) => g.number === t)?.name
-    || config.ivr_menus.find((m) => m.number === t)?.name || config.business_hours.find((h) => h.number === t)?.name;
+    || config.ivr_menus.find((m) => m.number === t)?.name;
   return name ? `${t} ${name}` : `${t} (gone)`;
 }
 
@@ -130,7 +127,7 @@ export default function IvrSection({ config, send, busy, apiBase }) {
   const save = async () => {
     const body = {
       name: form.name, options: form.options, fallback: form.fallback, timeout: Number(form.timeout),
-      retries: Number(form.retries), direct_dial: form.direct_dial,
+      retries: Number(form.retries), direct_dial: form.direct_dial, hours: form.hours || NO_HOURS,
     };
     const ok = form.isNew
       ? await send("POST", "/ivr", { ...body, number: form.number.trim() }, "Menu created. Now add its greeting.")
@@ -170,6 +167,7 @@ export default function IvrSection({ config, send, busy, apiBase }) {
                 <span key={k} className="pbx-chip">{k} → {describeTarget(config, m.options[k])}</span>
               ))}
             </div>
+            <HoursLine hours={m.hours} base={`/ivr/${m.number}`} send={send} busy={busy} />
             <Greeting path={`/ivr/${m.number}/greeting`} has={m.greeting} send={send} busy={busy} apiBase={apiBase}
               label={<>Greeting: {m.greeting ? "set" : <span className="pbx-hint">none yet, callers hear a beep</span>}</>} />
             <div className="idea-item-foot">
@@ -227,6 +225,8 @@ export default function IvrSection({ config, send, busy, apiBase }) {
             <input type="checkbox" checked={form.direct_dial} onChange={(e) => setForm({ ...form, direct_dial: e.target.checked })} />
             Callers who know an extension can dial it (a key 2 then waits a few seconds in case more digits follow)
           </label>
+          <HoursEditor config={config} self={form.number} value={form.hours}
+            onChange={(hours) => setForm({ ...form, hours })} />
           <div className="ticket-action-buttons">
             <button className="ticket-action-btn" onClick={() => setForm(null)}>Cancel</button>
             <button className="ticket-action-btn ticket-action-btn-primary"

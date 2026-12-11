@@ -3,7 +3,7 @@ import BillingPanel from "./BillingPanel";
 import TenantsSection from "./TenantsSection";
 import { chooseTenant, forgetTenant, setShownTenant, tenantHeaders } from "./pbxTenant";
 import IvrSection, { TargetSelect, describeTarget } from "./IvrSection";
-import HoursSection from "./HoursSection";
+import { HoursEditor, HoursLine, NO_HOURS } from "./HoursEditor";
 import RecordingsSection from "./RecordingsSection";
 import SaveToast, { busyText } from "./SaveToast";
 
@@ -20,7 +20,6 @@ const SECTIONS = [
   { key: "trunks", label: "Trunks & Outbound" },
   { key: "inbound", label: "Inbound & Ring Groups" },
   { key: "ivr", label: "IVR Menus" },
-  { key: "hours", label: "Business Hours" },
   { key: "recordings", label: "Recordings" },
   { key: "billing", label: "Billing" },
   { key: "tenants", label: "Tenants" },
@@ -204,7 +203,6 @@ export default function PbxPanel({ apiBase, callNumber }) {
       {section === "trunks" && <TrunksSection {...props} />}
       {section === "inbound" && <InboundSection {...props} />}
       {section === "ivr" && <IvrSection {...props} />}
-      {section === "hours" && <HoursSection {...props} />}
       {section === "recordings" && <RecordingsSection {...props} />}
       {section === "billing" && <BillingPanel apiBase={apiBase} />}
       {section === "tenants" && <TenantsSection {...props} switchTo={switchTo} />}
@@ -1553,7 +1551,6 @@ function CallLinksSection({ config, send, busy, apiBase }) {
     ...config.extensions.filter((e) => e.enabled).map((e) => ({ value: e.ext, label: `Extension ${e.ext} ${e.name}` })),
     ...config.ring_groups.map((g) => ({ value: g.number, label: `Ring group ${g.number} ${g.name}` })),
     ...config.ivr_menus.map((m) => ({ value: m.number, label: `IVR menu ${m.number} ${m.name}` })),
-    ...config.business_hours.map((h) => ({ value: h.number, label: `Business hours ${h.number} ${h.name}` })),
   ];
   const targetName = (t) => targets.find((x) => x.value === t)?.label || `${t} (switched off or gone)`;
 
@@ -1997,15 +1994,12 @@ function DestinationSelect({ config, value, onChange }) {
       <optgroup label="IVR menus">
         {config.ivr_menus.map((m) => <option key={m.number} value={m.number}>{m.number} · {m.name}</option>)}
       </optgroup>
-      <optgroup label="Business hours">
-        {config.business_hours.map((h) => <option key={h.number} value={h.number}>{h.number} · {h.name}</option>)}
-      </optgroup>
     </select>
   );
 }
 
 const EMPTY_GROUP = { number: "", name: "", strategy: "ringall", ring_time: 25, members: [], overflow: "",
-  queue_order: "ringall", max_wait: 300, wrapup: 5, max_callers: 0, announce: true, signed_in: [] };
+  queue_order: "ringall", max_wait: 300, wrapup: 5, max_callers: 0, announce: true, signed_in: [], hours: NO_HOURS };
 const GROUP_HOW = { ringall: "Ring all", hunt: "Hunt", queue: "Queue" };
 
 function InboundSection({ config, send, busy }) {
@@ -2013,13 +2007,14 @@ function InboundSection({ config, send, busy }) {
   const [group, setGroup] = useState(null); // null | { ...fields, isNew }
   const nameOf = (n) =>
     config.ring_groups.find((g) => g.number === n)?.name || config.extensions.find((e) => e.ext === n)?.name ||
-    config.ivr_menus.find((m) => m.number === n)?.name || config.business_hours.find((h) => h.number === n)?.name || "?";
+    config.ivr_menus.find((m) => m.number === n)?.name || "?";
   const extName = (n) => config.extensions.find((e) => e.ext === n);
 
   const saveGroup = async () => {
     const body = { name: group.name, strategy: group.strategy, ring_time: Number(group.ring_time), members: group.members,
       overflow: group.overflow || "", queue_order: group.queue_order, max_wait: Number(group.max_wait),
-      wrapup: Number(group.wrapup), max_callers: Number(group.max_callers), announce: group.announce };
+      wrapup: Number(group.wrapup), max_callers: Number(group.max_callers), announce: group.announce,
+      hours: group.hours || NO_HOURS };
     const ok = group.isNew
       ? await send("POST", "/ringgroups", { ...body, number: group.number.trim() || null }, "Ring group created.")
       : await send("PUT", `/ringgroups/${group.number}`, body, "Ring group saved.");
@@ -2117,6 +2112,7 @@ function InboundSection({ config, send, busy }) {
                   );
                 })}
               </div>
+              <HoursLine hours={g.hours} base={`/ringgroups/${g.number}`} send={send} busy={busy} />
               <div className="idea-item-foot">
                 <button className="ticket-action-btn" onClick={() => setGroup({ ...g, isNew: false })}>Edit</button>
                 <button
@@ -2195,6 +2191,8 @@ function InboundSection({ config, send, busy }) {
               <TargetSelect config={config} self={group.number} value={group.overflow || ""}
                 onChange={(v) => setGroup({ ...group, overflow: v })} empty="Hang up" />
             </label>
+            <HoursEditor config={config} self={group.number} value={group.hours}
+              onChange={(hours) => setGroup({ ...group, hours })} />
             <div className="ticket-action-buttons">
               <button className="ticket-action-btn" onClick={() => setGroup(null)}>Cancel</button>
               <button className="ticket-action-btn ticket-action-btn-primary"
