@@ -108,9 +108,8 @@ PORTAL_ROUTES = {
     # Ring groups that queue (queues.py): staff sign themselves in and out (the portal checks it's their extension).
     ("GET", "/api/pbx/queues/agent/{ext}"),
     ("PUT", "/api/pbx/queues/{number}/agent/{ext}"),
-    # opening hours (hours.py): set with the menu or group; open now / closed now by hand
+    # opening hours (hours.py): set with the menu; open now / closed now by hand
     ("PUT", "/api/pbx/ivr/{number}/override"),
-    ("PUT", "/api/pbx/ringgroups/{number}/override"),
     # Where the tenant's own numbers go (only that: adding, taking or
     # removing a number is the operator's, POST /inbound isn't here).
     ("PUT", "/api/pbx/inbound/{did}/target"),

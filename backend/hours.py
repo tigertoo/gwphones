@@ -1,5 +1,6 @@
 """
-Opening hours, on IVR menus and ring groups: open by the week (several
+Opening hours, on IVR menus (only: hours on both a menu and the group it
+leads to would be two clocks on one call): open by the week (several
 openings a day), closed calls sent elsewhere (any destination), "open now"
 or "closed now" set by hand, and special periods (Christmas closed, a half
 day on Christmas Eve) that come before the week on their dates, each with
@@ -7,11 +8,10 @@ its own hours (none: closed all day) and, if wanted, its own place for
 closed calls. Hours off: always open.
 
 pbx.py has the rule (hours_state, and hours_lines for the dialplan, at the
-start of the menu's or group's call) and stores them in the menu's or
-group's own row. Here: the checks for a save (menus and groups take
-"hours" in their own requests), the quick open/closed switch, and moving
-the schedules of before (numbers 4XX, until 10 December 2026) onto the
-menus and groups they opened to.
+start of the menu's call) and stores them in the menu's own row. Here: the
+checks for a save (a menu takes "hours" in its own request), the quick
+open/closed switch, and moving the schedules of before (numbers 4XX, until
+10 December 2026) onto the menus they opened to.
 """
 
 import json
@@ -82,7 +82,7 @@ def _target(conn, target: str, itself: str, what: str) -> str:
 
 
 def clean_hours(conn, h: OpeningHours, itself: str) -> dict:
-    """The columns for a menu's or group's opening hours (HOURS_COLUMNS), checked. itself: its own number."""
+    """The columns for a menu's opening hours (HOURS_COLUMNS), checked. itself: its own number."""
     week = {day: _ranges(h.week.get(day, []), day) for day in DAYS}
     if h.override not in OVERRIDES:
         raise HTTPException(400, "Set by hand is open, closed or neither.")
@@ -123,7 +123,7 @@ def summary(cols: dict) -> str:
 
 
 def save_hours(conn, table: str, number: str, h: Optional[OpeningHours]) -> str:
-    """Writes a menu's or group's hours (none sent: kept as they are); what changed, for the change log."""
+    """Writes a menu's hours (none sent: kept as they are); what changed, for the change log."""
     if h is None:
         return ""
     cols = clean_hours(conn, h, number)
@@ -154,9 +154,6 @@ def api_menu_override(number: str, req: OverrideRequest):
     return _override("ivr_menus", "menu", number, req)
 
 
-@router.put("/ringgroups/{number}/override")
-def api_group_override(number: str, req: OverrideRequest):
-    return _override("ring_groups", "ring group", number, req)
 
 
 # -- the schedules of before -------------------------------------------------------------------
@@ -175,10 +172,10 @@ def _holiday_periods(holidays: List[str], name: str) -> List[dict]:
 
 
 def move_schedules(conn):
-    """Once: each schedule (business_hours, 4XX) becomes the opening hours of the menu or ring group it sent
-    calls to when open, and everything that rang the schedule rings that instead. All or none, in one
-    transaction; the old table is kept, renamed. A schedule that can't move (it opened to an extension,
-    voicemail or another schedule, or shares its menu or group with another schedule) stops the move: logged,
+    """Once: each schedule (business_hours, 4XX) becomes the opening hours of the menu it sent calls to when
+    open, and everything that rang the schedule rings that instead. All or none, in one transaction; the old
+    table is kept, renamed. A schedule that can't move (it opened to anything but a menu, or shares its menu
+    with another schedule) stops the move: logged,
     and its table left as it is, so nothing is lost or quietly made always open."""
     has = lambda: conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_hours'").fetchone()
     if not has():
@@ -192,10 +189,10 @@ def move_schedules(conn):
         owners, problems = {}, []
         for h in schedules:
             tid, n, to = h["tenant_id"], h["number"], h["open_target"]
-            table = next((tb for tb in ("ivr_menus", "ring_groups") if conn.execute(
-                f"SELECT 1 FROM {tb} WHERE number = ? AND tenant_id = ?", (to, tid)).fetchone()), None)
+            table = "ivr_menus" if conn.execute("SELECT 1 FROM ivr_menus WHERE number = ? AND tenant_id = ?",
+                                                (to, tid)).fetchone() else None
             if not table:
-                problems.append(f"schedule {n} (tenant {tid}) opens to {to or 'nothing'}, not a menu or ring group")
+                problems.append(f"schedule {n} (tenant {tid}) opens to {to or 'nothing'}, not an IVR menu")
             elif (tid, to) in [(k[0], v[1]) for k, v in owners.items()]:
                 problems.append(f"schedule {n} (tenant {tid}) opens to {to}, as another schedule does")
             else:
@@ -205,7 +202,7 @@ def move_schedules(conn):
             if _warned:
                 return
             _warned.append(1)
-            changes_log.warning("Business hours NOT moved onto menus and ring groups: " + "; ".join(problems)
+            changes_log.warning("Business hours NOT moved onto IVR menus: " + "; ".join(problems)
                                 + ". Change those schedules (README, \"Opening hours\").")
             return
         moved = lambda tid, x: owners[(tid, x)][1] if (tid, x) in owners else x
@@ -221,7 +218,7 @@ def move_schedules(conn):
                          "WHERE number = ? AND tenant_id = ?",
                          (json.dumps({d: week.get(d, []) for d in DAYS}), moved(tid, h["closed_target"]),
                           h["override"], json.dumps(_holiday_periods(holidays, h["name"])), to, tid))
-        # everything that rang a schedule now rings its menu or group
+        # everything that rang a schedule now rings its menu
         for (tid, n), (_, to) in owners.items():
             for sql in ("UPDATE inbound_routes SET target = ? WHERE target = ? AND tenant_id = ?",
                         "UPDATE call_links SET target = ? WHERE target = ? AND tenant_id = ?",
@@ -241,5 +238,5 @@ def move_schedules(conn):
         conn.rollback()
         raise
     if owners:
-        changes_log.info("Business hours moved onto menus and ring groups: "
+        changes_log.info("Business hours moved onto IVR menus: "
                          + ", ".join(f"{n} -> {to} (tenant {tid})" for (tid, n), (_, to) in owners.items()))

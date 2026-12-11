@@ -1152,10 +1152,13 @@ missing. `asterisk -rx "queue show q1001-600"` shows a group's queue
 
 ### Opening hours (`backend/hours.py`)
 
-An IVR menu or a ring group can have opening hours (off: always open).
+An IVR menu can have opening hours (off: always open). Only menus: hours
+on a menu and on the group it leads to would be two clocks on one call. A
+number that should just ring a group by day goes to a menu with hours
+whose key 1 (and fallback, for callers who don't press) is the group.
 Each day can have up to four openings (around lunch, say); outside them,
-calls go where the menu or group sends closed calls (any destination: a
-"we're closed" menu, voicemail, another group). "Close now" / "Open now"
+calls go where the menu sends closed calls (any destination: a "we're
+closed" menu, voicemail, a ring group). "Close now" / "Open now"
 overrides the clock until it's switched back.
 
 Special periods (up to 30) come before the week on their dates: a name,
@@ -1165,10 +1168,10 @@ calls (Christmas: a menu saying when you're back). Where periods overlap,
 the shorter wins, then the first listed (Christmas Eve's half day inside
 the Christmas closure). Periods that are over are dropped on save.
 
-The hours apply on every way into the menu or group (inbound numbers,
-call links, other menus' keys, phones dialling it). The check comes first
-in its call, after its hop count (so menus and groups closing onto each
-other still end) and before a menu answers or a group rings anyone.
+The hours apply on every way into the menu (inbound numbers, call links,
+other menus' keys, phones dialling it). The check comes first in its
+call, after its hop count (so menus closing onto each other still end)
+and before it answers.
 
 Times are in `PBX_TIMEZONE` (default Europe/Dublin), passed to Asterisk
 explicitly, so the VPS's own clock zone doesn't matter. The dialplan
@@ -1179,16 +1182,19 @@ service's open/closed badge uses the same rule (`pbx.hours_state`).
 
 Until 10 December 2026 hours were schedules of their own (numbers 4XX,
 open to one place and closed to another). On the first start after that,
-each schedule moves onto the menu or ring group it opened to (its week,
+each schedule moves onto the menu it opened to (its week,
 closed target and override; its closed days become one-day periods,
 days in a row one period), and everything that rang the schedule (inbound
 numbers, call links, menu keys and fallbacks, group overflows, the
-default inbound route) rings that menu or group instead. The old table is
+default inbound route) rings that menu instead. The old table is
 kept as `business_hours_moved`. If any schedule can't move (it opened to
-an extension, voicemail or another schedule, or two opened to the same
-menu or group), nothing moves: the change log says which, and the
+anything but a menu, or two opened to the same menu), nothing moves: the change log says which, and the
 schedules stay in the database (but no longer answer) until they're
 changed by hand.
+
+Ring groups had opening hours too for a day (10-11 December 2026): any a
+group still has are switched off at start (the change log names them);
+give its menu the hours instead.
 
 ### Price cap and cheapest route (`backend/lcr.py`)
 

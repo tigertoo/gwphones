@@ -1,4 +1,4 @@
-"""Ring groups and IVR menus (with their greetings and opening hours): for a
+"""Ring groups, and IVR menus with their greetings and opening hours: for a
 tenant's admins only, so every route here sits on a router that checks
 that itself (a route added here can't forget it).
 
@@ -34,7 +34,7 @@ def api_routing(me: Signed = Depends(admin)):
     pick = lambda d, keys: {k: d.get(k) for k in keys}
     return {
         "ring_groups": [pick(g, ("number", "name", "strategy", "ring_time", "members", "overflow", "queue_order",
-                                 "max_wait", "wrapup", "max_callers", "announce", "signed_in", "hours"))
+                                 "max_wait", "wrapup", "max_callers", "announce", "signed_in"))
                         for g in r["ring_groups"]],
         "queue_orders": r["queue_orders"],
         "sign_code": r["sign_code"],
@@ -74,7 +74,6 @@ class Group(BaseModel):
     wrapup: int = 5
     max_callers: int = 0
     announce: bool = True
-    hours: Optional[dict] = None  # opening hours (gwphones checks them); none: kept as they are
 
 
 @router.post("/groups")
@@ -105,7 +104,7 @@ class Menu(BaseModel):
     timeout: int = 6
     retries: int = 3
     direct_dial: bool = False
-    hours: Optional[dict] = None
+    hours: Optional[dict] = None  # opening hours (gwphones checks them); none: kept as they are
 
 
 @router.post("/menus")
@@ -156,7 +155,7 @@ def api_delete_greeting(number: str, request: Request, me: Signed = Depends(admi
     return _done(r)
 
 
-# -- open now / closed now, by hand (a menu's or group's opening hours) ----------------------------
+# -- open now / closed now, by hand (a menu's opening hours) ----------------------------------------
 
 class Override(BaseModel):
     override: str = ""  # "", "open" or "closed"
@@ -166,11 +165,6 @@ class Override(BaseModel):
 def api_menu_override(number: str, req: Override, request: Request, me: Signed = Depends(admin)):
     return _save(me, request, "PUT", f"/ivr/{number}/override", _body(req), f"menu {number} {req.override or 'by its hours'}")
 
-
-@router.put("/groups/{number}/override")
-def api_group_override(number: str, req: Override, request: Request, me: Signed = Depends(admin)):
-    return _save(me, request, "PUT", f"/ringgroups/{number}/override", _body(req),
-                 f"ring group {number} {req.override or 'by its hours'}")
 
 
 # -- where the organisation's numbers go ------------------------------------------------------

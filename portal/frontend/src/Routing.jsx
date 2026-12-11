@@ -3,8 +3,8 @@ import { ApiError, del, get, post, put } from "./api";
 import { playMulaw, startRecording, toMulaw } from "./ivrAudio";
 import { Button, Field, Message, useAction } from "./ui";
 
-// Call routing, for admins: IVR menus with their greetings, ring groups
-// (each with opening hours if wanted, and "closed now" at the top), where
+// Call routing, for admins: IVR menus with their greetings and opening
+// hours (and "closed now" at the top), ring groups, where
 // the organisation's numbers go (read only: we set those), and call links.
 // Destinations come from the API with their labels.
 
@@ -69,7 +69,7 @@ function Destination({ data, value, onChange, empty = "Choose…", exclude = [],
 
 // -- opening hours (a menu's or ring group's) ----------------------------------------------------
 
-// Open or closed now, and switching it by hand. path: "/menus/500" or "/groups/600".
+// Open or closed now, and switching it by hand. path: "/menus/500".
 function HoursSwitch({ hours, path, onChange }) {
   const a = useAction();
   if (!hours?.on) return null;
@@ -112,7 +112,7 @@ function Ranges({ ranges, onChange, label }) {
   );
 }
 
-// The hours themselves, in a menu's or group's editor. value: { on, week, closed_target, override, periods }.
+// The hours themselves, in a menu's editor. value: { on, week, closed_target, override, periods }.
 function OpeningHours({ data, value, onChange, self }) {
   const h = value || NO_HOURS;
   const set = (k, v) => onChange({ ...h, [k]: v });
@@ -364,10 +364,8 @@ function GroupItem({ g, data, onChange }) {
           {HOW[g.strategy]}: {g.strategy === "queue"
             ? `${g.signed_in.length ? g.signed_in.join(", ") : "nobody"} signed in of ${g.members.join(", ")}`
             : g.members.join(", ")} · then {g.overflow ? describe(data, g.overflow) : "hang up"}</span></span>
-        {g.hours?.on && <span className={`tag ${g.hours.open_now ? "" : "tag-off"}`}>{g.hours.open_now ? "Open" : "Closed"}</span>}
       </button>
       {open && <div className="editor">
-        <HoursSwitch hours={g.hours} path={`/groups/${g.number}`} onChange={onChange} />
         <GroupEditor data={data} g={g} onDone={() => { setOpen(false); onChange(); }} onCancel={() => setOpen(false)} />
       </div>}
     </li>
@@ -388,13 +386,12 @@ function GroupEditor({ data, g, onDone, onCancel }) {
   const [wrapup, setWrapup] = useState(g?.wrapup ?? 5);
   const [maxCallers, setMaxCallers] = useState(g?.max_callers ?? 0);
   const [announce, setAnnounce] = useState(g ? g.announce : true);
-  const [hours, setHours] = useState(g?.hours || NO_HOURS);
   const queue = strategy === "queue";
   const a = useAction();
   const toggle = (ext) => setMembers(members.includes(ext) ? members.filter((m) => m !== ext) : [...members, ext]);
   const save = async () => {
     const body = { name, members, strategy, ring_time: Number(ringTime), overflow, queue_order: order,
-      max_wait: Math.round(Number(maxWait) * 60), wrapup: Number(wrapup), max_callers: Number(maxCallers), announce, hours };
+      max_wait: Math.round(Number(maxWait) * 60), wrapup: Number(wrapup), max_callers: Number(maxCallers), announce };
     const r = await a.run(() => (g ? put(`/groups/${g.number}`, body) : post("/groups", body)), "Saved.");
     if (r) onDone();
   };
@@ -449,7 +446,6 @@ function GroupEditor({ data, g, onDone, onCancel }) {
         <Destination data={data} value={overflow} onChange={setOverflow} empty="Hang up" self={g?.number}
           label="If nobody answers" />
       </Field>
-      <OpeningHours data={data} value={hours} onChange={setHours} self={g?.number} />
       {a.show}
       <div className="buttons">
         <Button busy={a.busy} disabled={!name.trim() || !members.length} onClick={save}>Save</Button>

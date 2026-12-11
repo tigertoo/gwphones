@@ -192,7 +192,7 @@ REC_DIR = os.environ.get("PBX_RECORDINGS_DIR", "/var/spool/asterisk/monitor/port
 REC_NAME_RE = re.compile(r"(\d{8}-\d{6})_(\d{3,4})_(\d{0,20}|unknown)_(in|out|int|req)_([0-9.]{1,40})\.ulaw")
 # Told to outside callers when calls may be recorded (an IVR-style greeting).
 REC_NOTICE = os.path.join(IVR_DIR, "recording-notice.ulaw")
-# Opening hours (hours.py), on IVR menus and ring groups: open or closed by
+# Opening hours (hours.py), on IVR menus: open or closed by
 # the clock in PBX_TIMEZONE (the VPS's own clock may be in another zone).
 # Until 10 December 2026 they were schedules of their own, numbers 4XX.
 PBX_TIMEZONE = os.environ.get("PBX_TIMEZONE", "Europe/Dublin")
@@ -680,8 +680,9 @@ def get_db() -> sqlite3.Connection:
                    "ring_groups ADD COLUMN max_callers INTEGER NOT NULL DEFAULT 0",
                    "ring_groups ADD COLUMN announce INTEGER NOT NULL DEFAULT 1",
                    "ring_groups ADD COLUMN away TEXT NOT NULL DEFAULT ''",
-                   # opening hours (hours.py), a menu's or group's own: on or not, the week ({"mon": [["09:00",
-                   # "17:30"]], ...}), where closed calls go, "open"/"closed" set by hand, and special periods
+                   # opening hours (hours.py), a menu's own: on or not, the week ({"mon": [["09:00", "17:30"]],
+                   # ...}), where closed calls go, "open"/"closed" set by hand, and special periods. Ring groups
+                   # had them too for a day (10-11 December 2026): their columns stay, unused, hours off.
                    *[f"{table} ADD COLUMN {column}" for table in ("ring_groups", "ivr_menus") for column in (
                        "hours_on INTEGER NOT NULL DEFAULT 0", "week TEXT NOT NULL DEFAULT '{}'",
                        "closed_target TEXT NOT NULL DEFAULT ''", "override TEXT NOT NULL DEFAULT ''",
@@ -727,7 +728,14 @@ def get_db() -> sqlite3.Connection:
         conn.commit()
     _move_tenant_settings(conn)
     _key_by_tenant(conn)
-    __import__("hours").move_schedules(conn)  # 4XX schedules onto their menus and groups (10 December 2026)
+    __import__("hours").move_schedules(conn)  # 4XX schedules onto their menus (10 December 2026)
+    # Opening hours are a menu's only (11 December 2026): any a ring group had are switched off.
+    if conn.execute("SELECT 1 FROM ring_groups WHERE hours_on = 1 LIMIT 1").fetchone():
+        off = [f"{r['number']} (tenant {r['tenant_id']})" for r in
+               conn.execute("SELECT number, tenant_id FROM ring_groups WHERE hours_on = 1")]
+        conn.execute("UPDATE ring_groups SET hours_on = 0, override = ''")
+        conn.commit()
+        changes_log.info(f"Opening hours are IVR menus' only now: switched off on ring groups {', '.join(off)}")
     if conn.execute("SELECT 1 FROM settings WHERE key = 'imported'").fetchone() is None:
         _import_existing(conn)
     missing = conn.execute("SELECT rowid FROM extensions WHERE vm_pin IS NULL").fetchall()
@@ -966,14 +974,9 @@ def check_target(conn, target: str, *, extras: bool = False, itself: str = "",
 
 
 def needs_keypad(conn, target: str, tenant: Optional[int] = None) -> bool:
-    """A call link reaching a menu, straight away or when a group or menu is
-    closed (its opening hours), shows a keypad."""
+    """A call link reaching a menu shows a keypad."""
     tenant = current_tenant() if tenant is None else tenant
-    menus = {r["number"] for r in conn.execute("SELECT number FROM ivr_menus WHERE tenant_id = ?", (tenant,))}
-    if target in menus:
-        return True
-    row = conn.execute("SELECT * FROM ring_groups WHERE number = ? AND tenant_id = ?", (target, tenant)).fetchone()
-    return bool(row and row["hours_on"] and any(c in menus for c in closed_targets(row)))
+    return bool(conn.execute("SELECT 1 FROM ivr_menus WHERE number = ? AND tenant_id = ?", (target, tenant)).fetchone())
 
 
 def live_call_links(conn) -> List[dict]:
@@ -1647,11 +1650,11 @@ def _hhmm(t: str) -> int:
     return int(t[:2]) * 100 + int(t[3:])
 
 
-MAX_PERIODS = 30  # special periods (holidays, a half day) a menu or group can have
+MAX_PERIODS = 30  # special periods (holidays, a half day) a menu can have
 
 
 def hours_periods(row) -> List[dict]:
-    """A menu's or group's special periods, as saved (hours.py checked them), in the order they apply: the
+    """A menu's special periods, as saved (hours.py checked them), in the order they apply: the
     shortest first (so a half day inside a longer closure wins), then as listed."""
     try:
         periods = [p for p in json.loads(row["periods"] or "[]") if isinstance(p, dict)]
@@ -1662,7 +1665,7 @@ def hours_periods(row) -> List[dict]:
 
 
 def closed_targets(row) -> List[str]:
-    """Everywhere a menu's or group's hours can send a caller: its own closed target and each period's."""
+    """Everywhere a menu's hours can send a caller: its own closed target and each period's."""
     return [c for c in [row["closed_target"], *[p.get("closed_target", "") for p in hours_periods(row)]] if c]
 
 
@@ -1692,7 +1695,7 @@ def hours_open_now(row, now: Optional[datetime] = None) -> bool:
 
 
 def hours_lines(row, d: dict, t: TenantNames) -> List[str]:
-    """A menu's or group's opening hours, at the start of its call (after its hop count): on to the label
+    """A menu's opening hours, at the start of its call (after its hop count): on to the label
     hopen when open, else to where closed calls go. The rule is hours_state's: dates as YYYYMMDD, times as
     1HHMM, the week as day + time (%u%H%M: Monday 9:30 is 10930), compared as numbers."""
     if not row["hours_on"] or row["override"] == "open":
@@ -1860,7 +1863,6 @@ def _ringgroups_context(conn, t: TenantNames) -> List[str]:
         # groups sending unanswered calls on to each other: the loop ends here
         out += [" same => n,Set(RGHOPS=$[0${RGHOPS} + 1])",
                 f" same => n,GotoIf($[${{RGHOPS}} > {MAX_GROUP_HOPS}]?stop)"]
-        out += hours_lines(g, d, t)  # closed: on to where closed calls go, before ringing anyone
         # its desk phone keys: the lamp, and **<number> answering its ringing call (inherited by its members' channels)
         out += [f" same => n,Set(__RGMARK={rg_mark(t, n)})", f" same => n,Set(__PICKUPMARK={rg_mark(t, n)})"]
         # Members on do not disturb are left out, at the time of the call.
@@ -2601,16 +2603,15 @@ def _used_as_target(conn, number: str) -> Optional[str]:
     for g in conn.execute("SELECT * FROM ring_groups WHERE tenant_id = ? ORDER BY number", (tid,)):
         if g["number"] != number and g["overflow"] in (number, f"vm:{number}"):
             return f"where ring group {g['number']} ({g['name']}) sends calls nobody answers"
-    # opening hours: where a menu or group sends calls when closed (kept while its hours are off, so held too)
-    for kind, table in (("IVR menu", "ivr_menus"), ("ring group", "ring_groups")):
-        for r in conn.execute(f"SELECT * FROM {table} WHERE tenant_id = ? ORDER BY number", (tid,)):
-            if r["number"] != number and {number, f"vm:{number}"} & set(closed_targets(r)):
-                return f"where {kind} {r['number']} ({r['name']}) sends calls when closed"
+    # opening hours: where a menu sends calls when closed (kept while its hours are off, so held too)
+    for r in conn.execute("SELECT * FROM ivr_menus WHERE tenant_id = ? ORDER BY number", (tid,)):
+        if r["number"] != number and {number, f"vm:{number}"} & set(closed_targets(r)):
+            return f"where IVR menu {r['number']} ({r['name']}) sends calls when closed"
     return None
 
 
 def hours_view(row) -> dict:
-    """A menu's or group's opening hours, as saved (periods in the order given), and whether it's open now."""
+    """A menu's opening hours, as saved (periods in the order given), and whether it's open now."""
     try:
         periods = [p for p in json.loads(row["periods"] or "[]") if isinstance(p, dict)]
     except (ValueError, TypeError):
@@ -3781,7 +3782,6 @@ class RingGroupRequest(BaseModel):
     wrapup: int = 5
     max_callers: int = 0
     announce: bool = True
-    hours: Optional[dict] = None  # opening hours (hours.OpeningHours); none: kept as they are
 
 
 GROUP_STRATEGIES = ("ringall", "hunt", "queue")
@@ -3819,18 +3819,7 @@ def group_view(r) -> dict:
     return {"number": r["number"], "name": r["name"], "strategy": r["strategy"], "ring_time": r["ring_time"],
             "members": _members(r), "overflow": r["overflow"], "queue_order": r["queue_order"],
             "max_wait": r["max_wait"], "wrapup": r["wrapup"], "max_callers": r["max_callers"],
-            "announce": bool(r["announce"]), "signed_in": queues.signed_in(r), "hours": hours_view(r)}
-
-
-def _save_hours(conn, table: str, number: str, hours: Optional[dict]) -> str:
-    import hours as hours_mod
-    if hours is None:
-        return ""
-    try:
-        h = hours_mod.OpeningHours(**hours)
-    except (TypeError, ValueError) as e:
-        raise HTTPException(400, f"Opening hours: {e}")
-    return hours_mod.save_hours(conn, table, number, h)
+            "announce": bool(r["announce"]), "signed_in": queues.signed_in(r)}
 
 
 def _group_said(g: dict) -> str:
@@ -3856,9 +3845,8 @@ def api_create_group(req: RingGroupRequest):
         conn.execute(f"INSERT INTO ring_groups (number, tenant_id, {', '.join(GROUP_COLUMNS)}) "
                      f"VALUES (?, ?, {', '.join('?' * len(GROUP_COLUMNS))})",
                      (number, tid, *[g[c] for c in GROUP_COLUMNS]))
-        said = _save_hours(conn, "ring_groups", number, req.hours)
         conn.commit()
-        result = apply_config(conn, f"Created ring group {number} ({g['name']}): {_group_said(g)}{said}")
+        result = apply_config(conn, f"Created ring group {number} ({g['name']}): {_group_said(g)}")
     return {"number": number, **result}
 
 
@@ -3874,9 +3862,8 @@ def api_update_group(number: str, req: RingGroupRequest):
         away = ",".join(m for m in row["away"].split(",") if m and m in g["members"].split(","))
         conn.execute(f"UPDATE ring_groups SET {', '.join(f'{c} = ?' for c in GROUP_COLUMNS)}, away = ? "
                      "WHERE number = ? AND tenant_id = ?", (*[g[c] for c in GROUP_COLUMNS], away, number, tid))
-        said = _save_hours(conn, "ring_groups", number, req.hours)
         conn.commit()
-        return apply_config(conn, f"Updated ring group {number}: {_group_said(g)}{said}")
+        return apply_config(conn, f"Updated ring group {number}: {_group_said(g)}")
 
 
 @router.delete("/ringgroups/{number}")

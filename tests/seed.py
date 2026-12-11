@@ -31,9 +31,7 @@ def seed():
     recordings.api_extension_recording("201", recordings.ExtensionRecording(always=True))
     recordings._store_notice(b"\xff" * 8000)
     pbx.api_create_group(pbx.RingGroupRequest(name="Everyone", members=["201", "202", "203"], overflow="vm:201"))
-    pbx.api_create_group(pbx.RingGroupRequest(name="Hunt", strategy="hunt", members=["202", "203"], hours={
-        "on": True, "week": {d: [["08:00", "18:00"]] for d in ("mon", "tue", "wed", "thu", "fri")},
-        "closed_target": "vm:202"}))
+    pbx.api_create_group(pbx.RingGroupRequest(name="Hunt", strategy="hunt", members=["202", "203"]))
     ivr.api_create_menu(ivr.MenuRequest(name="Main", options={"1": "600", "2": "vm:202", "0": "hangup"},
                                         fallback="201", direct_dial=True, hours=hours.OpeningHours(
         on=True, week={"mon": [["09:00", "13:00"], ["14:00", "17:30"]], "fri": [["09:00", "16:00"]]},

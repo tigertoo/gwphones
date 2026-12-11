@@ -1,4 +1,4 @@
-"""Opening hours on IVR menus and ring groups (hours.py, pbx.hours_state / hours_lines), and moving the
+"""Opening hours on IVR menus (hours.py, pbx.hours_state / hours_lines), and moving the
 schedules of before (business_hours, 4XX) onto them."""
 import json
 from datetime import datetime
@@ -30,11 +30,7 @@ WEEK = {d: [["09:00", "17:30"]] for d in ("mon", "tue", "wed", "thu", "fri")}
 
 def set_hours(op, kind, number, **hours):
     body = {"on": True, "week": WEEK, "closed_target": "vm:201", **hours}
-    if kind == "group":
-        r = op.put(f"/api/pbx/ringgroups/{number}", json={"name": "Office", "members": ["201", "202"], "hours": body})
-    else:
-        r = op.put(f"/api/pbx/ivr/{number}", json={"name": "Main", "options": {"1": "600"}, "hours": body})
-    return r
+    return op.put(f"/api/pbx/ivr/{number}", json={"name": "Main", "options": {"1": "600"}, "hours": body})
 
 
 def row(pbx, table, number):
@@ -86,16 +82,37 @@ def test_off_and_set_by_hand(h):
     assert row(pbx, "ivr_menus", "500")["hours_on"] == 1
 
 
-def test_groups_have_hours_too(h):
+def test_groups_have_no_hours(h):
+    """Hours are a menu's only: two clocks on one call (a menu with hours leading to a group with hours) would
+    be hard to follow."""
     main, pbx, op = h
-    assert set_hours(op, "group", "600", closed_target="500").status_code == 200
-    text = open(pbx.PORTAL_DIALPLAN).read()
-    group = text.split("exten => 600,1,")[1].split("exten =>")[0]
-    # after its hop count, before its lamp and ringing
-    assert group.index("RGHOPS") < group.index("Opening hours") < group.index("RGMARK")
-    assert "n(hclosed),Goto(portal-ivr-500,s,1)" in group
-    # a call link to it offers a keypad: closed, it reaches a menu
-    assert pbx.needs_keypad(pbx.get_db(), "600", 1)
+    r = op.put("/api/pbx/ringgroups/600", json={"name": "Office", "members": ["201"], "hours": {
+        "on": True, "week": WEEK, "closed_target": "vm:201"}})
+    assert r.status_code == 200  # (an old page's hours are ignored)
+    assert not row(pbx, "ring_groups", "600")["hours_on"]
+    assert "hours" not in op.get("/api/pbx/config").json()["ring_groups"][0]
+    assert op.put("/api/pbx/ringgroups/600/override", json={"override": "closed"}).status_code in (404, 405)
+    group = open(pbx.PORTAL_DIALPLAN).read().split("exten => 600,1,")[1].split("exten =>")[0]
+    assert "Opening hours" not in group
+
+
+def test_hours_a_group_had_are_switched_off(h):
+    main, pbx, op = h
+    conn = pbx.get_db()
+    conn.execute("UPDATE ring_groups SET hours_on = 1, override = 'closed' WHERE number = '600'")
+    conn.commit()
+    conn.close()
+    pbx.get_db().close()
+    g = row(pbx, "ring_groups", "600")
+    assert not g["hours_on"] and g["override"] == ""
+
+
+def test_a_menu_closed_onto_a_group(h):
+    main, pbx, op = h
+    set_hours(op, "menu", "500", closed_target="601")
+    menu = open(pbx.PORTAL_DIALPLAN).read().split("[portal-ivr-500]")[1].split("\n[")[0]
+    assert "n(hclosed),Goto(portal-ringgroups,601,1)" in menu
+    assert pbx.needs_keypad(pbx.get_db(), "500", 1) and not pbx.needs_keypad(pbx.get_db(), "600", 1)
 
 
 def test_menu_checks_before_answering(h):
@@ -127,17 +144,17 @@ def test_closed_targets_hold_what_they_name(h):
         {"name": "Christmas", "start": "2099-12-24", "end": "2099-12-26", "closed_target": "vm:203"}])
     r = op.delete("/api/pbx/extensions/203")
     assert r.status_code == 409 and "IVR menu 500" in r.json()["detail"]
-    set_hours(op, "group", "600", closed_target="601")
+    set_hours(op, "menu", "500", closed_target="601")
     r = op.delete("/api/pbx/ringgroups/601")
-    assert r.status_code == 409 and "ring group 600" in r.json()["detail"]
+    assert r.status_code == 409 and "IVR menu 500" in r.json()["detail"]
 
 
 def test_labels_all_there(h):
     from test_ceilings import jumps_bad
     main, pbx, op = h
     set_hours(op, "menu", "500", periods=CHRISTMAS)
-    set_hours(op, "group", "600", closed_target="500")
-    op.put("/api/pbx/ringgroups/601/override", json={"override": "closed"})
+    op.post("/api/pbx/ivr", json={"name": "Closed", "options": {"1": "601"},
+                                  "hours": {"on": True, "override": "closed", "closed_target": "500"}})
     assert jumps_bad(open(pbx.PORTAL_DIALPLAN).read()) == []
 
 
@@ -161,6 +178,7 @@ def old_schedules(pbx, *rows):
 def test_schedules_move_onto_their_menus_and_groups(h):
     main, pbx, op = h
     week = json.dumps({"mon": [["09:00", "17:00"]]})
+    assert op.post("/api/pbx/ivr", json={"name": "Sales", "options": {"1": "600"}}).status_code == 200  # 501
     conn = pbx.get_db()
     conn.execute("INSERT INTO inbound_routes (did, target, label, tenant_id) VALUES ('35315550000', '400', '', 1)")
     conn.execute("UPDATE ivr_menus SET options = ? WHERE number = '500'", (json.dumps({"1": "401", "2": "202"}),))
@@ -170,9 +188,9 @@ def test_schedules_move_onto_their_menus_and_groups(h):
     conn.close()
     old_schedules(pbx, ("400", "Office", week, json.dumps(["2099-12-25", "2099-12-26", "2099-12-31"]), "500",
                         "vm:201", ""),
-                  ("401", "Sales", week, "[]", "600", "400", "closed"))
+                  ("401", "Sales", week, "[]", "501", "400", "closed"))
     conn = pbx.get_db()  # moves them
-    m, g = row(pbx, "ivr_menus", "500"), row(pbx, "ring_groups", "600")
+    m, g = row(pbx, "ivr_menus", "500"), row(pbx, "ivr_menus", "501")
     assert m["hours_on"] and json.loads(m["week"])["mon"] == [["09:00", "17:00"]] and m["closed_target"] == "vm:201"
     assert [(p["start"], p["end"]) for p in json.loads(m["periods"])] == [("2099-12-25", "2099-12-26"),
                                                                           ("2099-12-31", "2099-12-31")]
@@ -180,15 +198,16 @@ def test_schedules_move_onto_their_menus_and_groups(h):
     assert g["hours_on"] and g["override"] == "closed" and g["closed_target"] == "500"
     # everything that rang a schedule rings its menu or group
     assert conn.execute("SELECT target FROM inbound_routes WHERE did = '35315550000'").fetchone()["target"] == "500"
-    assert json.loads(row(pbx, "ivr_menus", "500")["options"]) == {"1": "600", "2": "202"}
+    assert json.loads(row(pbx, "ivr_menus", "500")["options"]) == {"1": "501", "2": "202"}
     assert row(pbx, "ring_groups", "601")["overflow"] == "500"
-    assert pbx.get_settings(conn)["inbound_default"] == "600"
+    assert pbx.get_settings(conn)["inbound_default"] == "501"
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert "business_hours" not in tables and "business_hours_moved" in tables
 
 
 @pytest.mark.parametrize("schedules", [
     [("400", "Ext", "{}", "[]", "201", "hangup", "")],  # opens to an extension
+    [("400", "Group", "{}", "[]", "600", "hangup", "")],  # opens to a ring group (hours are menus' only)
     [("400", "A", "{}", "[]", "500", "hangup", ""), ("401", "B", "{}", "[]", "500", "hangup", "")],  # one menu, two
 ])
 def test_schedules_that_cant_move_stay(h, schedules):

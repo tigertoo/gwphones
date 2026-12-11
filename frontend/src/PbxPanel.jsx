@@ -3,7 +3,6 @@ import BillingPanel from "./BillingPanel";
 import TenantsSection from "./TenantsSection";
 import { chooseTenant, forgetTenant, setShownTenant, tenantHeaders } from "./pbxTenant";
 import IvrSection, { TargetSelect, describeTarget } from "./IvrSection";
-import { HoursEditor, HoursLine, NO_HOURS } from "./HoursEditor";
 import RecordingsSection from "./RecordingsSection";
 import SaveToast, { busyText } from "./SaveToast";
 
@@ -1999,7 +1998,7 @@ function DestinationSelect({ config, value, onChange }) {
 }
 
 const EMPTY_GROUP = { number: "", name: "", strategy: "ringall", ring_time: 25, members: [], overflow: "",
-  queue_order: "ringall", max_wait: 300, wrapup: 5, max_callers: 0, announce: true, signed_in: [], hours: NO_HOURS };
+  queue_order: "ringall", max_wait: 300, wrapup: 5, max_callers: 0, announce: true, signed_in: [] };
 const GROUP_HOW = { ringall: "Ring all", hunt: "Hunt", queue: "Queue" };
 
 function InboundSection({ config, send, busy }) {
@@ -2013,8 +2012,7 @@ function InboundSection({ config, send, busy }) {
   const saveGroup = async () => {
     const body = { name: group.name, strategy: group.strategy, ring_time: Number(group.ring_time), members: group.members,
       overflow: group.overflow || "", queue_order: group.queue_order, max_wait: Number(group.max_wait),
-      wrapup: Number(group.wrapup), max_callers: Number(group.max_callers), announce: group.announce,
-      hours: group.hours || NO_HOURS };
+      wrapup: Number(group.wrapup), max_callers: Number(group.max_callers), announce: group.announce };
     const ok = group.isNew
       ? await send("POST", "/ringgroups", { ...body, number: group.number.trim() || null }, "Ring group created.")
       : await send("PUT", `/ringgroups/${group.number}`, body, "Ring group saved.");
@@ -2112,7 +2110,6 @@ function InboundSection({ config, send, busy }) {
                   );
                 })}
               </div>
-              <HoursLine hours={g.hours} base={`/ringgroups/${g.number}`} send={send} busy={busy} />
               <div className="idea-item-foot">
                 <button className="ticket-action-btn" onClick={() => setGroup({ ...g, isNew: false })}>Edit</button>
                 <button
@@ -2191,8 +2188,6 @@ function InboundSection({ config, send, busy }) {
               <TargetSelect config={config} self={group.number} value={group.overflow || ""}
                 onChange={(v) => setGroup({ ...group, overflow: v })} empty="Hang up" />
             </label>
-            <HoursEditor config={config} self={group.number} value={group.hours}
-              onChange={(hours) => setGroup({ ...group, hours })} />
             <div className="ticket-action-buttons">
               <button className="ticket-action-btn" onClick={() => setGroup(null)}>Cancel</button>
               <button className="ticket-action-btn ticket-action-btn-primary"

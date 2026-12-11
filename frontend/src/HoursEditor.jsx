@@ -1,9 +1,9 @@
 import React from "react";
 import { TargetSelect } from "./IvrSection";
 
-// Opening hours, on IVR menus and ring groups: see backend/hours.py. The
-// week, where closed calls go, special periods (holidays, a half day), and
-// open now / closed now by hand. Used in the menu and ring group editors.
+// Opening hours, on IVR menus: see backend/hours.py. The week, where closed
+// calls go, special periods (holidays, a half day), and open now / closed
+// now by hand. Used in the menu editor.
 
 const DAYS = [["mon", "Monday"], ["tue", "Tuesday"], ["wed", "Wednesday"], ["thu", "Thursday"], ["fri", "Friday"],
   ["sat", "Saturday"], ["sun", "Sunday"]];
@@ -103,7 +103,7 @@ function RangesEditor({ ranges, onChange }) {
   );
 }
 
-// value: { on, week, closed_target, override, periods }; self: the menu's or group's own number.
+// value: { on, week, closed_target, override, periods }; self: the menu's own number.
 export function HoursEditor({ config, value, onChange, self }) {
   const h = value || NO_HOURS;
   const set = (k, v) => onChange({ ...h, [k]: v });
@@ -149,8 +149,7 @@ export function HoursEditor({ config, value, onChange, self }) {
   );
 }
 
-// In a menu's or group's list entry: open or closed now, a summary, and switching by hand.
-// base: "/ivr/500" or "/ringgroups/600".
+// In a menu's list entry: open or closed now, a summary, and switching by hand. base: "/ivr/500".
 export function HoursLine({ hours, base, send, busy }) {
   if (!hours?.on) return null;
   const override = (value, text) => send("PUT", `${base}/override`, { override: value }, text);

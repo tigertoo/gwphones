@@ -42,7 +42,7 @@ def test_build_a_call_flow(world):
     assert {"201", "202", "600", "500", "vm:201", "hangup"} <= values and "203" not in values
     assert admin.put("/api/menus/500/override", json={"override": "closed"}).status_code == 200
     assert admin.get("/api/routing").json()["ivr_menus"][0]["hours"]["override"] == "closed"
-    assert admin.put("/api/groups/600/override", json={"override": "open"}).status_code == 200
+    assert admin.put("/api/groups/600/override", json={"override": "open"}).status_code in (404, 405)  # menus only
     # in use: gwphones' plain answer is passed on
     r = admin.delete("/api/groups/600")
     assert r.status_code == 409 and "Change that first" in r.json()["detail"]
